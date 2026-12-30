@@ -543,6 +543,16 @@ impl Config {
         self.fences.iter_mut().find(|f| f.id == id)
     }
 
+    /// Set the lock on every fence at once. Returns true if any fence changed.
+    pub fn set_all_locked(&mut self, locked: bool) -> bool {
+        let mut changed = false;
+        for f in &mut self.fences {
+            changed |= f.locked != locked;
+            f.locked = locked;
+        }
+        changed
+    }
+
     /// First run (or no fences left): create the category fences for the current desktop.
     pub fn ensure_initialized(&mut self, items: &[DesktopItem], area: &Rect, m: &Metrics) -> bool {
         if !self.fences.is_empty() {
@@ -892,6 +902,33 @@ mod tests {
             modified: 0,
             size: 0,
         }
+    }
+
+    #[test]
+    fn set_all_locked_locks_and_unlocks_every_fence() {
+        let fence = |id: u64, locked: bool| Fence {
+            id,
+            title: format!("Fence {id}"),
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+            collapsed: false,
+            color: "slate".to_string(),
+            opacity: None,
+            locked,
+            auto_category: None,
+            items: Vec::new(),
+        };
+        let mut cfg = Config {
+            fences: vec![fence(1, true), fence(2, false), fence(3, false)],
+            ..Config::default()
+        };
+        assert!(cfg.set_all_locked(true));
+        assert!(cfg.fences.iter().all(|f| f.locked));
+        assert!(!cfg.set_all_locked(true));
+        assert!(cfg.set_all_locked(false));
+        assert!(cfg.fences.iter().all(|f| !f.locked));
     }
 
     #[test]

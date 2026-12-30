@@ -4,6 +4,15 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.6] - 2026-12-30
+
+### Ændret
+
+- Højreklik på en ramme viser nu «Lock fence» eller «Unlock fence» alt efter rammens tilstand.
+  Punkterne «Lock all fences» og «Unlock all fences» er tilføjet til højreklik på en ramme, på
+  skrivebordet og på tray-ikonet. Alle steder bruger samme funktion, så alle rammer låses eller
+  oplåses på én gang.
+
 ## [2026.12.5] - 2026-12-30
 
 ### Rettet

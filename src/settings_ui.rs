@@ -1194,12 +1194,7 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
         ID_LOCK_ALL | ID_UNLOCK_ALL if code == BN_CLICKED => {
             let locked = id == ID_LOCK_ALL;
             let effects = app::try_with_app(|app| {
-                let mut changed = false;
-                for f in &mut app.cfg.fences {
-                    changed |= f.locked != locked;
-                    f.locked = locked;
-                }
-                if changed {
+                if app.cfg.set_all_locked(locked) {
                     vec![Effect::SaveConfig, Effect::RedrawAll]
                 } else {
                     Vec::new()

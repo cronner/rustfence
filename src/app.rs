@@ -75,6 +75,8 @@ const CMD_SORT_BASE: u32 = 160;
 const CMD_SORT_REV: u32 = 164;
 const CMD_LOCK: u32 = 113;
 const CMD_REMOVE_FENCE: u32 = 114;
+const CMD_LOCK_ALL: u32 = 115;
+const CMD_UNLOCK_ALL: u32 = 116;
 const CMD_COLOR_BASE: u32 = 120;
 const CMD_COLOR_TEAL: u32 = CMD_COLOR_BASE + model::COLORS.len() as u32;
 const CMD_OPEN_ITEM: u32 = 190;
@@ -2456,11 +2458,19 @@ fn build_fence_menu(app: &App, fence_id: u64, item: Option<&str>) -> Option<HMEN
             add_menu_item(sub, CMD_SORT_REV, "Reverse order", MF_STRING);
             add_submenu(menu, sub, "Sort icons");
         }
-        let mut lock_flags = MF_STRING;
-        if f.locked {
-            lock_flags |= MF_CHECKED;
-        }
-        add_menu_item(menu, CMD_LOCK, "Lock fence", lock_flags);
+        add_menu_item(
+            menu,
+            CMD_LOCK,
+            if f.locked {
+                "Unlock fence"
+            } else {
+                "Lock fence"
+            },
+            MF_STRING,
+        );
+        add_separator(menu);
+        add_menu_item(menu, CMD_LOCK_ALL, "Lock all fences", MF_STRING);
+        add_menu_item(menu, CMD_UNLOCK_ALL, "Unlock all fences", MF_STRING);
         add_separator(menu);
         add_menu_item(menu, CMD_REMOVE_FENCE, "Remove fence", MF_STRING);
         add_separator(menu);
@@ -2542,6 +2552,9 @@ fn build_desktop_menu(app: &App) -> Option<HMENU> {
             flags,
         );
         add_separator(menu);
+        add_menu_item(menu, CMD_LOCK_ALL, "Lock all fences", MF_STRING);
+        add_menu_item(menu, CMD_UNLOCK_ALL, "Unlock all fences", MF_STRING);
+        add_separator(menu);
         add_menu_item(menu, CMD_SETTINGS, "Settings…", MF_STRING);
         add_menu_item(menu, CMD_OPEN_CONFIG, "Open config folder", MF_STRING);
         add_menu_item(menu, CMD_EXIT, "Exit RustFence", MF_STRING);
@@ -2572,6 +2585,8 @@ fn build_tray_menu(app: &App) -> Option<HMENU> {
         );
         add_menu_item(menu, CMD_AUTO_ORGANIZE, "Auto-organize icons", MF_STRING);
         add_menu_item(menu, CMD_NEW_FENCE, "New fence", MF_STRING);
+        add_menu_item(menu, CMD_LOCK_ALL, "Lock all fences", MF_STRING);
+        add_menu_item(menu, CMD_UNLOCK_ALL, "Unlock all fences", MF_STRING);
         add_separator(menu);
         add_menu_item(menu, CMD_OPEN_CONFIG, "Open config folder", MF_STRING);
         add_menu_item(menu, CMD_EXIT, "Exit RustFence", MF_STRING);
@@ -2719,6 +2734,15 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
                 }
                 effects.push(Effect::SaveConfig);
                 effects.push(Effect::Redraw(fid));
+            }
+        }
+        CMD_LOCK_ALL | CMD_UNLOCK_ALL => {
+            if app.cfg.set_all_locked(cmd == CMD_LOCK_ALL) {
+                for v in app.views.values_mut() {
+                    v.hover = Hot::None;
+                }
+                effects.push(Effect::SaveConfig);
+                effects.push(Effect::RedrawAll);
             }
         }
         CMD_REMOVE_FENCE => {
