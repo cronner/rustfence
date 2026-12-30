@@ -4,6 +4,18 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.1] - 2026-12-30
+
+### Tilføjet
+
+- **Installationsprogram**: `rustfence-2026.12.1-windows-x64-setup.exe` installerer RustFence
+  for den aktuelle bruger uden administratorrettigheder. Det lægger filerne i
+  `%LOCALAPPDATA%\Programs\RustFence`, opretter genveje i Start-menuen, føjer
+  installationsmappen til brugerens `PATH` og opretter en post under «Apps og funktioner» med
+  afinstallation. En kørende RustFence fra samme mappe lukkes pænt først. Kan køres uden
+  dialoger med `/S` og med `--dir <sti>` og `--launch`. Installationsprogrammet er skrevet i
+  ren Rust og ligger i `src/bin/rustfence-setup/`.
+
 ## [2026.12.0] - 2026-12-30
 
 Første udgave af RustFence.

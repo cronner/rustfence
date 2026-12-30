@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/rustfence.manifest");
     println!("cargo:rerun-if-changed=build.rs");
 
+    embed_installer_payload();
     check_embedded_version();
     if build_with_windows_sdk() {
         return;
@@ -16,6 +17,50 @@ fn main() {
     // Fallback for toolchains that ship windres (or MSVC environments).
     let res = embed_resource::compile("assets/rustfence.rc", embed_resource::NONE);
     res.manifest_optional().ok();
+}
+
+/// For the setup binary (`--features installer`): write a small file in OUT_DIR that points
+/// `include_bytes!` at the built app binaries and the docs, so the installer carries them
+/// without keeping a second copy in git. The app binaries must be built first.
+fn embed_installer_payload() {
+    if std::env::var_os("CARGO_FEATURE_INSTALLER").is_none() {
+        return;
+    }
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    // OUT_DIR is <target>/<profile>/build/<pkg>/<hash>/out; the profile dir is the parent
+    // of the nearest `build` folder above it.
+    let profile_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .expect("profile directory above OUT_DIR/build")
+        .to_path_buf();
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let files = [
+        ("APP_BYTES", profile_dir.join("rustfence.exe")),
+        ("CLI_BYTES", profile_dir.join("rustfence-cli.exe")),
+        ("README_BYTES", manifest_dir.join("README.md")),
+        ("LICENSE_BYTES", manifest_dir.join("LICENSE")),
+    ];
+    let mut code = String::new();
+    for (name, path) in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        assert!(
+            path.is_file(),
+            "installer payload missing: {}\nBuild the app first: cargo build --release --bins",
+            path.display()
+        );
+        let literal = path
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        code.push_str(&format!(
+            "pub static {name}: &[u8] = include_bytes!(\"{literal}\");\n"
+        ));
+    }
+    std::fs::write(out_dir.join("payload.rs"), code).expect("write payload.rs");
 }
 
 /// The manifest and resource file carry the Windows version as literal text. Fail the build

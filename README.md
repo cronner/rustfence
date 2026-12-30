@@ -8,14 +8,38 @@ ingen C/C++-afhængigheder.
 ## Download
 
 Hent den nyeste udgave under [Releases](https://github.com/cronner/rustfence/releases/latest).
-Filerne hedder `rustfence-<version>-windows-x64.zip` og `rustfence-<version>-windows-x64.exe`,
-fx `rustfence-2026.12.0-windows-x64.zip`.
+Filerne hedder:
 
-- Zip-filen indeholder `rustfence.exe`, `rustfence-cli.exe`, `README.md` og `LICENSE`.
-- `.exe`-filen er selve programmet.
+- `rustfence-<version>-windows-x64-setup.exe` — installationsprogram til Windows.
+- `rustfence-<version>-windows-x64.zip` — `rustfence.exe`, `rustfence-cli.exe`, `README.md` og `LICENSE`.
+- `rustfence-<version>-windows-x64.exe` — selve programmet, som kan køres uden installation.
 
-Krav: Windows 10 eller 11, 64-bit. Programmet skal ikke installeres; læg filerne i en mappe
-og start `rustfence.exe`.
+Krav: Windows 10 eller 11, 64-bit. Filen er ikke kodesigneret, så Windows kan vise en
+advarsel første gang («Flere oplysninger» → «Kør alligevel»).
+
+### Installer
+
+Start `rustfence-...-setup.exe` og svar på spørgsmålene. Installationsprogrammet:
+
+- installerer for den aktuelle bruger, så der kræves ingen administratorrettigheder;
+- lægger filerne i `%LOCALAPPDATA%\Programs\RustFence`;
+- laver genveje i Start-menuen og en post under «Apps og funktioner»;
+- føjer installationsmappen til brugerens `PATH`, så `rustfence-cli` virker i en terminal;
+- lukker en kørende RustFence fra samme mappe, før filerne udskiftes.
+
+Indstillinger i `%APPDATA%\RustFence` røres ikke. Afinstaller via «Apps og funktioner»,
+genvejen «Uninstall RustFence» eller `uninstall.exe` i installationsmappen.
+
+Installationsprogrammet kan også køres uden dialoger:
+
+    rustfence-2026.12.1-windows-x64-setup.exe /S
+    rustfence-2026.12.1-windows-x64-setup.exe /S --dir D:\Apps\RustFence --launch
+    "%LOCALAPPDATA%\Programs\RustFence\uninstall.exe" /S
+
+`/S` (eller `--silent`) installerer uden spørgsmål og starter ikke programmet. Brug `--launch`
+for at starte det bagefter, og `--dir <sti>` for en anden mappe. Se alle flag med
+`rustfence-2026.12.1-windows-x64-setup.exe --help`. Den portable zip og `.exe` virker stadig
+uden installation.
 
 ## Funktioner
 
@@ -61,6 +85,10 @@ Kræver Rust (edition 2024) på Windows:
 
     cargo build --release --bins
     cargo test --release
+
+Installationsprogrammet lægger de to exe-filer ind i sig selv, så byg dem først:
+
+    cargo build --release --features installer --bin rustfence-setup
 
 ## Versionering
 

@@ -3,7 +3,7 @@ name = "rustfence"
 # Calendar versioning like Home Assistant: YYYY.MONTH.PATCH, where MONTH is the release
 # month without a leading zero. Bump PATCH for each fix release in the same month
 # (2026.12.0, 2026.12.1, ...); the next month starts at 2027.1.0.
-version = "2026.12.0"
+version = "2026.12.1"
 edition = "2024"
 description = "A fast, light desktop icon organizer for Windows, in Rust"
 license = "GPL-3.0-or-later"
@@ -25,6 +25,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
@@ -34,6 +35,12 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# Builds the installer (`rustfence-setup`). It embeds the two app binaries, so build them first:
+#   cargo build --release --bins
+#   cargo build --release --features installer --bin rustfence-setup
+installer = []
+
 [[bin]]
 name = "rustfence"
 path = "src/main.rs"
@@ -41,6 +48,11 @@ path = "src/main.rs"
 [[bin]]
 name = "rustfence-cli"
 path = "src/bin/rustfence-cli.rs"
+
+[[bin]]
+name = "rustfence-setup"
+path = "src/bin/rustfence-setup/main.rs"
+required-features = ["installer"]
 
 [build-dependencies]
 embed-resource = "3.0.12"
