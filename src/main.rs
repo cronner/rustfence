@@ -479,8 +479,10 @@ fn real_main() -> i32 {
     let mut cfg = model::load_config(&config_path);
     let desktop_items = items::scan_items_in(&scan_dirs(&args));
     let area = args.area.unwrap_or_else(win::primary_work_area);
-    let m =
-        Metrics::new(win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2) as f32 / 96.0);
+    let m = Metrics::with_look(
+        win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2) as f32 / 96.0,
+        &cfg.look,
+    );
     let mut changed = cfg.ensure_initialized(&desktop_items, &area, &m);
     changed |= cfg.sync_items(&desktop_items);
     if changed {
@@ -602,8 +604,10 @@ fn run_preview_only(args: &Args, dir: &Path) -> i32 {
     let mut cfg = model::load_config_readonly(&cfg_path);
     let desktop_items = items::scan_items_in(&scan_dirs(args));
     let area = args.area.unwrap_or_else(win::primary_work_area);
-    let m =
-        Metrics::new(win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2) as f32 / 96.0);
+    let m = Metrics::with_look(
+        win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2) as f32 / 96.0,
+        &cfg.look,
+    );
     let _ = cfg.ensure_initialized(&desktop_items, &area, &m);
     let _ = cfg.sync_items(&desktop_items);
     run_preview(dir, &cfg, &desktop_items, &m);
@@ -624,7 +628,7 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
     let map: HashMap<&str, &DesktopItem> = items.iter().map(|i| (i.key.as_str(), i)).collect();
     for f in &cfg.fences {
         let dpi = win::dpi_for_point(f.x + f.width / 2, f.y + 16);
-        let m = Metrics::new(dpi as f32 / 96.0);
+        let m = Metrics::with_look(dpi as f32 / 96.0, &cfg.look);
         let fitems: Vec<DesktopItem> = f
             .items
             .iter()
@@ -640,7 +644,8 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             scroll: 0,
             m,
             accent: model::color_rgb(&f.color),
-            alpha: cfg.panel_opacity(&f.color),
+            alpha: cfg.fence_opacity(f),
+            sheen: cfg.look.sheen,
         };
         let Some((w, h, pixels)) = paint::render_fence_preview(&p, 0x2B2F52) else {
             println!("fence {}: render failed", f.id);

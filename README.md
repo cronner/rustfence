@@ -45,9 +45,13 @@ uden installation.
 
 - Grupper skrivebordets ikoner i glass-rammer med titel og farve (slate, blue, violet,
   emerald, amber, rose, cyan, light, teal glass eller din egen `#RRGGBB` / `#AARRGGBB`).
+- Udseende-indstillinger: panel-gennemsigtighed (fælles eller pr. ramme), hjørner,
+  ikonstørrelse (32–64 px), titel- og etiketstørrelse, centreret eller venstrejusteret titel,
+  skygge, glas-glans og ikonetiketter til eller fra.
 - Træk ikoner mellem rammer eller tilbage til skrivebordet.
 - Træk og skaler rammer med snapping til kanter og til hinanden.
-- Lås, klap sammen eller ekspander en ramme.
+- Lås, klap sammen eller ekspander en ramme. I indstillingsvinduet kan du låse eller låse op
+  for alle rammer på én gang.
 - Sorter efter navn, dato, type eller størrelse.
 - Indstillingsvindue: klik på bakkeikonet eller vælg «Settings…» i en menu.
 - `Ctrl+Alt+Space` (eller dobbeltklik på det tomme skrivebord) viser eller skjuler rammerne.
@@ -64,6 +68,7 @@ uden installation.
     rustfence-cli status
     rustfence-cli fence list
     rustfence-cli fence create --title "Arbejde" --color blue
+    rustfence-cli fence update Arbejde --opacity 80 --locked
     rustfence-cli item move "Rapport.docx" --to Arbejde
     rustfence-cli organize
 
@@ -78,7 +83,9 @@ så AI-assistenter kan læse og ændre skrivebordet. Registrér den fx med:
 
 Klik på bakkeikonet (eller højreklik og vælg «Settings…»), eller kør `rustfence --settings`,
 for at åbne indstillingsvinduet. Her ændrer du rammer, ikoner og skrivebordsmuligheder med
-mus og tastatur. Ændringer gemmes med det samme.
+mus og tastatur. Gruppen «Appearance» styrer, hvordan alle rammer ser ud (gennemsigtighed,
+hjørner, ikon- og tekststørrelse, skygge, glans og etiketter). «Lock all» og «Unlock all»
+låser eller åbner alle rammer. Ændringer gemmes med det samme.
 
 Config ligger i `%APPDATA%\RustFence\config.json`. Brug `--config <sti>` for en anden fil.
 

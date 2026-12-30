@@ -1,7 +1,7 @@
 //! Pure geometry for fences: metrics, grid layout, hit testing, drop slots and snapping.
 //! Nothing here touches Win32, so it is all unit-testable.
 
-use crate::model::Fence;
+use crate::model::{Fence, Look};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -80,6 +80,13 @@ pub struct Metrics {
     pub margin: i32,
     pub snap_dist: i32,
     pub grip: i32,
+    /// Title and label text scale factors from the look settings (1.0 = default).
+    pub title_scale: f32,
+    pub label_scale: f32,
+    /// Draw the icon labels under the icons.
+    pub show_labels: bool,
+    /// Center the title in the title bar; false aligns it to the left.
+    pub center_title: bool,
 }
 
 impl Metrics {
@@ -113,20 +120,73 @@ impl Metrics {
             margin: r(24.0),
             snap_dist: r(12.0),
             grip: r(22.0),
+            title_scale: 1.0,
+            label_scale: 1.0,
+            show_labels: true,
+            center_title: true,
         }
     }
 
+    /// Metrics for the user's look settings: icon size, label size, corner radius and shadow
+    /// change the cell grid and the window margin along with the drawing.
+    pub fn with_look(scale: f32, look: &Look) -> Metrics {
+        let mut m = Metrics::new(scale);
+        let s = m.scale;
+        let r = |v: f32| (v * s).round() as i32;
+        m.radius = r(look.radius() as f32);
+        if !look.shadow {
+            // No shadow, no transparent margin around the panel.
+            m.shadow = 0;
+        }
+        m.icon = r(look.icon_px() as f32);
+        m.title_scale = look.title_factor();
+        m.label_scale = look.label_factor();
+        m.show_labels = look.show_labels;
+        m.center_title = look.center_title;
+        // A wider icon needs a wider column; small icons keep the classic column width so
+        // the label still has room.
+        m.cell_w = (m.icon + r(44.0)).max(r(92.0));
+        // Icon at the top of the cell, then room for a two-line label under it.
+        let label_room = if m.show_labels {
+            2 * r(15.0 * m.label_scale) + r(2.0)
+        } else {
+            0
+        };
+        m.cell_h = m.icon + r(8.0) + label_room;
+        // Free desktop icons use one grid pitch, so a large icon or big labels also grow the
+        // free-icon cell; the next row then never overlaps the label.
+        m.free_cell_h = m.free_cell_h.max(m.icon + r(6.0) + label_room);
+        m
+    }
+
     pub fn title_font(&self) -> f32 {
-        14.0 * self.scale
+        14.0 * self.scale * self.title_scale
     }
 
     pub fn label_font(&self) -> f32 {
-        11.5 * self.scale
+        11.5 * self.scale * self.label_scale
     }
 
     /// Line height of one label line.
     pub fn label_line_h(&self) -> f32 {
-        15.0 * self.scale
+        15.0 * self.scale * self.label_scale
+    }
+
+    /// Height of a free desktop icon window; the same as the free-icon grid cell, so rows never
+    /// overlap even with a large icon or large labels.
+    pub fn free_icon_height(&self) -> i32 {
+        self.free_cell_h
+    }
+
+    /// Height of the drag ghost card: an icon cell, with room for a two-line label even when
+    /// labels are hidden on the desktop.
+    pub fn ghost_height(&self) -> i32 {
+        let s = self.scale;
+        let label = self.icon
+            + (6.0 * s).round() as i32
+            + 2 * (15.0 * s * self.label_scale).round() as i32
+            + (2.0 * s).round() as i32;
+        (self.cell_h + 4).max(label)
     }
 
     pub fn hint_font(&self) -> f32 {
@@ -819,5 +879,82 @@ mod tests {
         assert_eq!(m.icon, 72);
         assert_eq!(m.shadow, 24);
         assert_eq!(m.radius, 18);
+    }
+
+    #[test]
+    fn look_settings_shape_the_grid_and_fonts() {
+        // Default look is the classic geometry.
+        let d = Metrics::with_look(1.0, &Look::default());
+        let n = Metrics::new(1.0);
+        assert_eq!((d.icon, d.cell_w, d.cell_h), (n.icon, n.cell_w, n.cell_h));
+        assert_eq!((d.radius, d.shadow), (12, 16));
+        assert_eq!(
+            (d.title_font(), d.label_font(), d.label_line_h()),
+            (14.0, 11.5, 15.0)
+        );
+        assert_eq!(d.free_icon_height(), 100);
+
+        // Large icons widen and heighten the cells and leave the panel margin alone.
+        let big = Metrics::with_look(
+            1.0,
+            &Look {
+                icon_size: 64,
+                ..Look::default()
+            },
+        );
+        assert_eq!(big.icon, 64);
+        assert_eq!(big.cell_w, 108);
+        assert_eq!(big.cell_h, 64 + 8 + 32);
+        assert_eq!(big.shadow, 16);
+
+        // No labels: only the icon and its padding remain in the cell.
+        let bare = Metrics::with_look(
+            1.0,
+            &Look {
+                show_labels: false,
+                ..Look::default()
+            },
+        );
+        assert_eq!(bare.cell_h, 56);
+        assert!(!bare.show_labels);
+        let f = fence(0, 0, 2 * 92 + 20, 300);
+        // A cell is taller than the icon, so the icon sits in the first cell only.
+        assert_eq!(
+            hit_test(&f, 4, 0, &bare, 10 + 10, 36 + 6 + 10),
+            Hot::Icon(0)
+        );
+        assert_eq!(
+            hit_test(&f, 4, 0, &bare, 10 + 10, 36 + 6 + 56 + 10),
+            Hot::Icon(2)
+        );
+
+        // Bigger text scales the fonts, the line height and the label room.
+        let loud = Metrics::with_look(
+            1.0,
+            &Look {
+                label_scale: 130,
+                title_scale: 115,
+                corner_radius: 0,
+                shadow: false,
+                ..Look::default()
+            },
+        );
+        assert_eq!(loud.radius, 0);
+        assert_eq!(loud.shadow, 0);
+        assert_eq!(loud.label_font(), 11.5 * 1.3);
+        assert_eq!(loud.label_line_h(), 15.0 * 1.3);
+        assert_eq!(loud.title_font(), 14.0 * 1.15);
+        assert_eq!(loud.cell_h, 48 + 8 + 2 * 20 + 2);
+        // Without labels a free icon keeps its cell; large icons/labels grow the window.
+        assert_eq!(bare.free_icon_height(), 100);
+        let big_labels = Metrics::with_look(
+            1.0,
+            &Look {
+                icon_size: 64,
+                label_scale: 130,
+                ..Look::default()
+            },
+        );
+        assert_eq!(big_labels.free_icon_height(), 64 + 6 + 2 * 20 + 2);
     }
 }

@@ -324,14 +324,14 @@ pub(crate) enum Effect {
     Exit,
 }
 
-pub(crate) fn fence_metrics(f: &Fence) -> Metrics {
+pub(crate) fn fence_metrics(cfg: &Config, f: &Fence) -> Metrics {
     let dpi = win::dpi_for_point(f.x + f.width / 2, f.y + f.height / 2);
-    Metrics::new(dpi as f32 / 96.0)
+    Metrics::with_look(dpi as f32 / 96.0, &cfg.look)
 }
 
-pub(crate) fn area_metrics(area: &Rect) -> Metrics {
+pub(crate) fn area_metrics(cfg: &Config, area: &Rect) -> Metrics {
     let dpi = win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2);
-    Metrics::new(dpi as f32 / 96.0)
+    Metrics::with_look(dpi as f32 / 96.0, &cfg.look)
 }
 
 pub(crate) fn default_area(app: &App) -> Rect {
@@ -355,7 +355,7 @@ fn resolve_items(f: &Fence, items: &[DesktopItem]) -> Vec<DesktopItem> {
 fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
     let view = app.views.get(&id)?;
     let fence = app.cfg.find(id)?.clone();
-    let m = fence_metrics(&fence);
+    let m = fence_metrics(&app.cfg, &fence);
     let items = resolve_items(&fence, &app.items);
     let n = items.len();
     let scroll = layout::clamp_scroll(view.scroll, &fence, n, &m);
@@ -379,7 +379,8 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
         _ => None,
     };
     let accent = model::color_rgb(&fence.color);
-    let alpha = app.cfg.panel_opacity(&fence.color);
+    let alpha = app.cfg.fence_opacity(&fence);
+    let sheen = app.cfg.look.sheen;
     Some((
         view.hwnd,
         FencePaint {
@@ -393,6 +394,7 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
             m,
             accent,
             alpha,
+            sheen,
         },
     ))
 }
@@ -407,8 +409,8 @@ fn ghost_job(app: &App) -> Option<(HWND, GhostPaint)> {
     let m = app
         .cfg
         .find(*from)
-        .map(fence_metrics)
-        .unwrap_or_else(|| area_metrics(&default_area(app)));
+        .map(|f| fence_metrics(&app.cfg, f))
+        .unwrap_or_else(|| area_metrics(&app.cfg, &default_area(app)));
     Some((
         ghost,
         GhostPaint {
@@ -424,13 +426,13 @@ fn ghost_job(app: &App) -> Option<(HWND, GhostPaint)> {
 /// Stored free-icon positions are kept; the other icons fill the first free grid cells.
 fn free_cells(app: &App) -> Vec<(i32, i32)> {
     let area = default_area(app);
-    let m = area_metrics(&area);
+    let m = area_metrics(&app.cfg, &area);
     let blocked: Vec<Rect> = app
         .cfg
         .fences
         .iter()
         .map(|f| {
-            let fm = fence_metrics(f);
+            let fm = fence_metrics(&app.cfg, f);
             Rect::new(f.x, f.y, f.width, fm.panel_height(f))
         })
         .collect();
@@ -448,7 +450,7 @@ fn free_cells(app: &App) -> Vec<(i32, i32)> {
 /// and the cells of all other free icons.
 fn free_drop_cell(app: &App, key: &str, sx: i32, sy: i32) -> Option<(i32, i32)> {
     let area = default_area(app);
-    let m = area_metrics(&area);
+    let m = area_metrics(&app.cfg, &area);
     let monitors = win::monitor_rects();
     let cells = free_cells(app);
     let mut taken: Vec<Rect> = app
@@ -456,7 +458,7 @@ fn free_drop_cell(app: &App, key: &str, sx: i32, sy: i32) -> Option<(i32, i32)> 
         .fences
         .iter()
         .map(|f| {
-            let fm = fence_metrics(f);
+            let fm = fence_metrics(&app.cfg, f);
             Rect::new(f.x, f.y, f.width, fm.panel_height(f))
         })
         .collect();
@@ -475,7 +477,7 @@ fn free_drop_cell(app: &App, key: &str, sx: i32, sy: i32) -> Option<(i32, i32)> 
 /// grid is computed once for the whole batch.
 fn free_jobs(app: &App) -> Vec<(HWND, FreeIconPaint, String, i32, i32)> {
     let area = default_area(app);
-    let m = area_metrics(&area);
+    let m = area_metrics(&app.cfg, &area);
     let cells = free_cells(app);
     app.cfg
         .desktop_icons
@@ -891,7 +893,7 @@ fn free_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
 fn drag_icon_move(app: &mut App, screen: (i32, i32), source: u64) -> Vec<Effect> {
     let mut effects = Vec::new();
     app.ghost_cursor = screen;
-    let m = area_metrics(&default_area(app));
+    let m = area_metrics(&app.cfg, &default_area(app));
     let threshold = (4.0 * m.scale).round().max(3.0) as i32;
     let (start, was_active, old_hover) = match &app.drag {
         Drag::Icon {
@@ -944,7 +946,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
         .map(|(id, _)| *id)?;
     let fidx = app.cfg.fences.iter().position(|f| f.id == id)?;
     let f = app.cfg.fences[fidx].clone();
-    let m = fence_metrics(&f);
+    let m = fence_metrics(&app.cfg, &f);
     let view = *app.views.get(&id)?;
     let n = f.items.len();
 
@@ -969,7 +971,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                         .iter()
                         .filter(|o| o.id != id)
                         .map(|o| {
-                            let om = fence_metrics(o);
+                            let om = fence_metrics(&app.cfg, o);
                             Rect::new(o.x, o.y, o.width, om.panel_height(o))
                         })
                         .collect();
@@ -992,7 +994,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                         *moved |= moved_now;
                     }
                     let f = &app.cfg.fences[fidx];
-                    let mm = fence_metrics(f);
+                    let mm = fence_metrics(&app.cfg, f);
                     let outer = mm.outer_rect(f);
                     // SAFETY: moving our own fence window without changing z-order. Child
                     // windows use their parent's client coordinates.
@@ -1025,7 +1027,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                         .iter()
                         .filter(|o| o.id != id)
                         .map(|o| {
-                            let om = fence_metrics(o);
+                            let om = fence_metrics(&app.cfg, o);
                             Rect::new(o.x, o.y, o.width, om.panel_height(o))
                         })
                         .collect();
@@ -1377,7 +1379,7 @@ fn find_drop_target(app: &App, sx: i32, sy: i32, source: u64) -> Option<(u64, us
         if f.collapsed || (f.locked && *fid != source) {
             continue;
         }
-        let m = fence_metrics(f);
+        let m = fence_metrics(&app.cfg, f);
         let panel = m.panel_rect(f);
         if !panel.contains(sx, sy) {
             continue;
@@ -1398,7 +1400,7 @@ fn finish_drag(app: &mut App, effects: &mut Vec<Effect>) {
         Drag::Fence { id, moved, .. } => {
             if moved {
                 if let Some(fidx) = app.cfg.fences.iter().position(|f| f.id == id) {
-                    let m = fence_metrics(&app.cfg.fences[fidx]);
+                    let m = fence_metrics(&app.cfg, &app.cfg.fences[fidx]);
                     let f = &app.cfg.fences[fidx];
                     let others: Vec<Rect> = app
                         .cfg
@@ -1458,7 +1460,7 @@ fn finish_drag(app: &mut App, effects: &mut Vec<Effect>) {
             if active {
                 let (cx, cy) = app.ghost_cursor;
                 let over_fence = app.cfg.fences.iter().any(|f| {
-                    let m = fence_metrics(f);
+                    let m = fence_metrics(&app.cfg, f);
                     m.panel_rect(f).contains(cx, cy)
                 });
                 if let Some((target, slot)) = hover {
@@ -1904,7 +1906,7 @@ pub(crate) fn run_effects(effects: Vec<Effect>) {
             Effect::Rename(id) => {
                 let info = with_app(|app| {
                     let f = app.cfg.find(id)?;
-                    let m = fence_metrics(f);
+                    let m = fence_metrics(&app.cfg, f);
                     Some((app.top, f.title.clone(), m.panel_rect(f), m.scale))
                 });
                 if let Some((top, title, rect, scale)) = info
@@ -2043,11 +2045,11 @@ fn do_show_ghost() {
             return None;
         }
         let m = match &app.drag {
-            Drag::Icon { from, .. } => app.cfg.find(*from).map(fence_metrics),
+            Drag::Icon { from, .. } => app.cfg.find(*from).map(|f| fence_metrics(&app.cfg, f)),
             _ => None,
         }
-        .unwrap_or_else(|| area_metrics(&default_area(app)));
-        Some((m.cell_w + 8, m.cell_h + 4))
+        .unwrap_or_else(|| area_metrics(&app.cfg, &default_area(app)));
+        Some((m.cell_w + 8, m.ghost_height()))
     });
     if let Some((w, h)) = need {
         let parent = with_app(|app| app.layer.defview_window());
@@ -2119,7 +2121,7 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
             .iter()
             .filter(|f| !app.views.contains_key(&f.id))
             .map(|f| {
-                let m = fence_metrics(f);
+                let m = fence_metrics(&app.cfg, f);
                 let outer = m.outer_rect(f);
                 let (lx, ly) = win::screen_to_client(defview, outer.x, outer.y);
                 (f.id, lx, ly, outer.w, outer.h)
@@ -2213,7 +2215,7 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
     let parent = with_app(|app| app.layer.defview_window());
     let missing: Vec<(String, i32, i32, i32, i32, bool)> = with_app(|app| {
         let area = default_area(app);
-        let m = area_metrics(&area);
+        let m = area_metrics(&app.cfg, &area);
         let cells = free_cells(app);
         let hidden = app.peek;
         let defview = app.layer.defview_window();
@@ -2225,7 +2227,14 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
             .filter_map(|(i, k)| {
                 let (x, y) = *cells.get(i)?;
                 let (lx, ly) = win::screen_to_client(defview, x, y);
-                Some((k.clone(), lx, ly, m.free_cell_w, m.free_cell_h, hidden))
+                Some((
+                    k.clone(),
+                    lx,
+                    ly,
+                    m.free_cell_w,
+                    m.free_icon_height(),
+                    hidden,
+                ))
             })
             .collect()
     });
@@ -2614,7 +2623,7 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
     match cmd {
         CMD_NEW_FENCE => {
             let (mx, my) = app.menu_pos;
-            let m = Metrics::new(win::dpi_for_point(mx, my) as f32 / 96.0);
+            let m = Metrics::with_look(win::dpi_for_point(mx, my) as f32 / 96.0, &app.cfg.look);
             let area = app
                 .area_override
                 .unwrap_or_else(|| win::work_area_for_point(mx, my));
@@ -2629,7 +2638,7 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
         }
         CMD_AUTO_ORGANIZE => {
             let area = default_area(app);
-            let m = area_metrics(&area);
+            let m = area_metrics(&app.cfg, &area);
             // An explicit auto-organize brings back category fences the user removed.
             app.cfg.disabled_categories.clear();
             app.cfg.auto_organize(&app.items, &area, &m);
@@ -2712,7 +2721,7 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
         CMD_REMOVE_FENCE => {
             if let Some(fid) = ctx.fence {
                 let area = default_area(app);
-                let m = area_metrics(&area);
+                let m = area_metrics(&app.cfg, &area);
                 if app.cfg.remove_fence(fid, &app.items, &area, &m) {
                     effects.push(Effect::SaveConfig);
                     effects.push(Effect::SyncWindows);

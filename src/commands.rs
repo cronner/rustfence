@@ -113,8 +113,8 @@ fn item_json(app: &App, item: &DesktopItem) -> Value {
     })
 }
 
-fn fence_json(f: &Fence) -> Value {
-    let m = fence_metrics(f);
+fn fence_json(cfg: &Config, f: &Fence) -> Value {
+    let m = fence_metrics(cfg, f);
     json!({
         "id": f.id,
         "title": f.title,
@@ -126,6 +126,7 @@ fn fence_json(f: &Fence) -> Value {
         "collapsed": f.collapsed,
         "locked": f.locked,
         "color": f.color,
+        "opacity": f.opacity,
         "auto_category": f.auto_category,
         "items": f.items,
         "count": f.items.len(),
@@ -198,7 +199,12 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             )
         }
         "fences.list" => {
-            let list: Vec<Value> = app.cfg.fences.iter().map(fence_json).collect();
+            let list: Vec<Value> = app
+                .cfg
+                .fences
+                .iter()
+                .map(|f| fence_json(&app.cfg, f))
+                .collect();
             (
                 ipc_ok(json!({"count": list.len(), "fences": list})),
                 effects,
@@ -211,7 +217,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             };
             let f = app.cfg.find(id).cloned();
             match f {
-                Some(f) => (ipc_ok(json!({"fence": fence_json(&f)})), effects),
+                Some(f) => (ipc_ok(json!({"fence": fence_json(&app.cfg, &f)})), effects),
                 None => (ipc_err("not_found", "Fence not found"), effects),
             }
         }
@@ -223,7 +229,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
                 return (ipc_err("invalid", "Unknown color"), effects);
             }
             let area = default_area(app);
-            let m = area_metrics(&area);
+            let m = area_metrics(&app.cfg, &area);
             let x = arg_i32(args, "x").unwrap_or(area.x + area.w / 3);
             let y = arg_i32(args, "y").unwrap_or(area.y + area.h / 3);
             let width = arg_i32(args, "width");
@@ -249,7 +255,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             effects.push(Effect::SaveConfig);
             effects.push(Effect::SyncWindows);
             match f {
-                Some(f) => (ipc_ok(json!({"fence": fence_json(&f)})), effects),
+                Some(f) => (ipc_ok(json!({"fence": fence_json(&app.cfg, &f)})), effects),
                 None => (ipc_err("internal", "Fence was not created"), effects),
             }
         }
@@ -264,7 +270,16 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             {
                 return (ipc_err("invalid", "Unknown color"), effects);
             }
-            let m = area_metrics(&default_area(app));
+            let opacity = match args.get("opacity") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(a) if a <= 255 => Some(Some(a as u8)),
+                    _ => return (ipc_err("invalid", "opacity must be 0-255 or null"), effects),
+                },
+                Some(_) => return (ipc_err("invalid", "opacity must be 0-255 or null"), effects),
+            };
+            let m = area_metrics(&app.cfg, &default_area(app));
             let mut changed = false;
             if let Some(f) = app.cfg.find_mut(id) {
                 if let Some(t) = args.get("title").and_then(Value::as_str) {
@@ -277,6 +292,11 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
                 if let Some(c) = color {
                     changed |= f.color != c;
                     f.color = c.to_string();
+                }
+                if let Some(next) = opacity {
+                    // A number sets this fence's own opacity; null clears it again.
+                    changed |= f.opacity != next;
+                    f.opacity = next;
                 }
                 if let Some(b) = args.get("locked").and_then(Value::as_bool) {
                     changed |= f.locked != b;
@@ -309,7 +329,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             let f = app.cfg.find(id).cloned();
             match f {
                 Some(f) => (
-                    ipc_ok(json!({"fence": fence_json(&f), "changed": changed})),
+                    ipc_ok(json!({"fence": fence_json(&app.cfg, &f), "changed": changed})),
                     effects,
                 ),
                 None => (ipc_err("not_found", "Fence not found"), effects),
@@ -321,7 +341,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
                 Err(e) => return (e, effects),
             };
             let area = default_area(app);
-            let m = area_metrics(&area);
+            let m = area_metrics(&app.cfg, &area);
             if !app.cfg.remove_fence(id, &app.items, &area, &m) {
                 return (ipc_err("not_found", "Fence not found"), effects);
             }
@@ -351,7 +371,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             let f = app.cfg.find(id).cloned();
             match f {
                 Some(f) => (
-                    ipc_ok(json!({"fence": fence_json(&f), "changed": changed})),
+                    ipc_ok(json!({"fence": fence_json(&app.cfg, &f), "changed": changed})),
                     effects,
                 ),
                 None => (ipc_err("not_found", "Fence not found"), effects),
@@ -457,7 +477,7 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
         }
         "organize" => {
             let area = default_area(app);
-            let m = area_metrics(&area);
+            let m = area_metrics(&app.cfg, &area);
             app.cfg.disabled_categories.clear();
             app.cfg.auto_organize(&app.items, &area, &m);
             effects.push(Effect::SaveConfig);

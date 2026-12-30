@@ -66,6 +66,8 @@ pub struct FencePaint {
     pub accent: u32,
     /// Panel opacity (0..=255) for the accent color.
     pub alpha: u8,
+    /// Draw the glass sheen highlight from the top edge.
+    pub sheen: bool,
 }
 
 /// Snapshot for painting one free desktop icon window.
@@ -815,6 +817,9 @@ pub fn shadow_alpha(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32, bl
 /// Write the panel's soft shadow (premultiplied black) into the zeroed surface. The panel
 /// itself is drawn over it by GDI+, so only the fringe around the panel stays visible.
 unsafe fn draw_panel_shadow(surface: &mut Surface, f: &Fence, m: &Metrics) {
+    if m.shadow <= 0 {
+        return;
+    }
     let s = m.scale;
     let sh = m.shadow as f32;
     let x = sh;
@@ -986,32 +991,34 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
     }
 
     // Glass sheen: a soft white glow from the top edge, clipped to the rounded panel.
-    let sheen_h = (ph * 0.55).max(1.0);
-    GdipSetClipPath(g, panel, CombineModeReplace);
-    let sheen_rect = RectF {
-        X: x0,
-        Y: y0,
-        Width: w,
-        // Slightly taller than the filled area so the last row lands at near-zero alpha
-        // instead of wrapping around to the bright start colour.
-        Height: sheen_h + 4.0,
-    };
-    let mut sheen: *mut GpLineGradient = null_mut();
-    let sheen_alpha = if light { 70 } else { 24 };
-    if GdipCreateLineBrushFromRect(
-        &sheen_rect,
-        argb(sheen_alpha, 255, 255, 255),
-        argb(0, 255, 255, 255),
-        LinearGradientModeVertical,
-        WrapModeTile,
-        &mut sheen,
-    )
-    .0 == 0
-    {
-        GdipFillRectangle(g, sheen as *mut GpBrush, x0, y0, w, sheen_h);
-        GdipDeleteBrush(sheen as *mut GpBrush);
+    if p.sheen {
+        let sheen_h = (ph * 0.55).max(1.0);
+        GdipSetClipPath(g, panel, CombineModeReplace);
+        let sheen_rect = RectF {
+            X: x0,
+            Y: y0,
+            Width: w,
+            // Slightly taller than the filled area so the last row lands at near-zero alpha
+            // instead of wrapping around to the bright start colour.
+            Height: sheen_h + 4.0,
+        };
+        let mut sheen: *mut GpLineGradient = null_mut();
+        let sheen_alpha = if light { 70 } else { 24 };
+        if GdipCreateLineBrushFromRect(
+            &sheen_rect,
+            argb(sheen_alpha, 255, 255, 255),
+            argb(0, 255, 255, 255),
+            LinearGradientModeVertical,
+            WrapModeTile,
+            &mut sheen,
+        )
+        .0 == 0
+        {
+            GdipFillRectangle(g, sheen as *mut GpBrush, x0, y0, w, sheen_h);
+            GdipDeleteBrush(sheen as *mut GpBrush);
+        }
+        let _ = GdipResetClip(g);
     }
-    let _ = GdipResetClip(g);
 
     // Hairline glass border: bright at the top, fading toward the bottom.
     let (border_top, border_bottom) = if light {
@@ -1041,12 +1048,24 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
     let btn_w = btn.w as f32;
     let btn_h = btn.h as f32;
 
-    // Centered semibold title.
-    let title_x = x0 + 28.0 * s;
-    // Leave room for the padlock glyph as well as the collapse chevron.
-    let title_w = (w - 56.0 * s - if f.locked { 26.0 * s } else { 0.0 }).max(12.0);
+    // Semibold title: centered or left-aligned, always leaving room for the padlock glyph
+    // and the collapse chevron.
+    let lock_room = if f.locked { 26.0 * s } else { 0.0 };
+    let (title_x, title_w, title_align) = if m.center_title {
+        (
+            x0 + 28.0 * s,
+            (w - 56.0 * s - lock_room).max(12.0),
+            StringAlignmentCenter,
+        )
+    } else {
+        (
+            x0 + 16.0 * s,
+            (w - 60.0 * s - lock_room).max(12.0),
+            StringAlignmentNear,
+        )
+    };
     let title_font = cached_font(m.title_font(), Weight::Semibold);
-    let title_fmt = make_fmt(StringAlignmentCenter, StringAlignmentCenter, true, true);
+    let title_fmt = make_fmt(title_align, StringAlignmentCenter, true, true);
     draw_text(
         g,
         &f.title,
@@ -1245,7 +1264,17 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
                 pal.ink(40),
             );
         }
-        draw_label(g, &item.name, m, cx, cy, cell_w, pal.text, pal.text_shadow);
+        draw_label(
+            g,
+            &item.name,
+            m,
+            cx,
+            cy,
+            cell_w,
+            pal.text,
+            pal.text_shadow,
+            false,
+        );
     }
 
     // Drop indicator
@@ -1382,13 +1411,18 @@ unsafe fn draw_label(
     cell_w: f32,
     color: u32,
     shadow: u32,
+    always: bool,
 ) {
+    if !always && !m.show_labels {
+        return;
+    }
     let s = m.scale;
     let font = cached_font(m.label_font(), Weight::Regular);
     let fmt = make_fmt(StringAlignmentCenter, StringAlignmentNear, true, false);
     let line_h = m.label_line_h();
     let (l1, l2) = wrap_two_lines(g, name, font, cell_w - 8.0 * s);
-    let text_y = cy + 54.0 * s;
+    // The label starts right under the icon, whatever its size.
+    let text_y = cy + (m.icon + (6.0 * s).round() as i32) as f32;
     let tx = cx + 2.0 * s;
     let tw = cell_w - 4.0 * s;
     for (li, line_text) in [Some(&l1), l2.as_ref()].into_iter().enumerate() {
@@ -1417,7 +1451,7 @@ pub fn redraw_ghost(hwnd: HWND, gh: &GhostPaint) {
     let m = &gh.m;
     let s = m.scale;
     let w = m.cell_w + 8;
-    let h = m.cell_h + 4;
+    let h = m.ghost_height();
     let x = gh.cursor.0 - (m.cell_w / 2 + 4);
     let y = gh.cursor.1 - (m.icon / 2 + (4.0 * s) as i32 + 2);
     // SAFETY: all GDI/GDI+ handles created below are released before returning.
@@ -1474,6 +1508,7 @@ pub fn redraw_ghost(hwnd: HWND, gh: &GhostPaint) {
             cell_w,
             argb(248, 255, 255, 255),
             argb(120, 0, 0, 0),
+            true,
         );
         GdipDeleteGraphics(g);
         GdipDisposeImage(bmp as *mut GpImage);
@@ -1494,7 +1529,7 @@ unsafe fn draw_free_icon_base(g: *mut GpGraphics, p: &FreeIconPaint, key: &str) 
     let m = &p.m;
     let s = m.scale;
     let w = m.free_cell_w;
-    let h = m.free_cell_h;
+    let h = m.free_icon_height();
     let wf = w as f32;
     let hf = h as f32;
     if p.selected {
@@ -1551,6 +1586,7 @@ unsafe fn draw_free_icon_base(g: *mut GpGraphics, p: &FreeIconPaint, key: &str) 
         wf,
         argb(248, 255, 255, 255),
         argb(190, 0, 0, 0),
+        false,
     );
 }
 
@@ -1572,7 +1608,7 @@ unsafe fn paint_free_icon(surface: &mut Surface, p: &FreeIconPaint, key: &str) {
 /// Draw a free desktop icon into its layered window and place the window at `(x, y)`.
 pub fn redraw_free_icon(hwnd: HWND, p: &FreeIconPaint, key: &str, x: i32, y: i32) {
     let w = p.m.free_cell_w;
-    let h = p.m.free_cell_h;
+    let h = p.m.free_icon_height();
     // SAFETY: all GDI/GDI+ handles created below are released before returning.
     unsafe {
         let Some(mut surface) = Surface::new(w, h) else {
@@ -1629,7 +1665,7 @@ pub fn render_free_icon_preview(
     bg: u32,
 ) -> Option<(i32, i32, Vec<u8>)> {
     let w = p.m.free_cell_w;
-    let h = p.m.free_cell_h;
+    let h = p.m.free_icon_height();
     // SAFETY: GDI+ handles are released before returning; the pixel buffer is copied out.
     unsafe {
         let mut surface = Surface::new(w, h)?;

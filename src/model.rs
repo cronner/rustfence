@@ -204,6 +204,10 @@ pub struct Fence {
     pub collapsed: bool,
     #[serde(default = "default_color_key")]
     pub color: String,
+    /// Panel opacity override for this fence (0..=255); `None` uses the global opacity
+    /// setting, which in turn falls back to the color's own alpha.
+    #[serde(default)]
+    pub opacity: Option<u8>,
     #[serde(default)]
     pub locked: bool,
     /// `Some(category)` for fences that auto-organize keeps filled.
@@ -220,6 +224,84 @@ fn default_color_key() -> String {
 
 fn yes() -> bool {
     true
+}
+
+fn default_corner_radius() -> u8 {
+    12
+}
+
+fn default_icon_size() -> u8 {
+    48
+}
+
+fn default_text_scale() -> u8 {
+    100
+}
+
+/// Appearance settings shared by all fences (the "Appearance" group in the settings window).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    /// Corner radius in logical pixels (0..=28); 0 gives square corners.
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: u8,
+    /// Draw the soft drop shadow behind each fence.
+    #[serde(default = "yes")]
+    pub shadow: bool,
+    /// Draw the glass sheen highlight from the top edge of each fence.
+    #[serde(default = "yes")]
+    pub sheen: bool,
+    /// Icon edge length in logical pixels (24..=96); the default is 48.
+    #[serde(default = "default_icon_size")]
+    pub icon_size: u8,
+    /// Title text size in percent of the default (70..=160).
+    #[serde(default = "default_text_scale")]
+    pub title_scale: u8,
+    /// Icon label text size in percent of the default (70..=160).
+    #[serde(default = "default_text_scale")]
+    pub label_scale: u8,
+    /// Center the title in the title bar; false aligns it to the left.
+    #[serde(default = "yes")]
+    pub center_title: bool,
+    /// Show the icon labels under the icons.
+    #[serde(default = "yes")]
+    pub show_labels: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look {
+            corner_radius: 12,
+            shadow: true,
+            sheen: true,
+            icon_size: 48,
+            title_scale: 100,
+            label_scale: 100,
+            center_title: true,
+            show_labels: true,
+        }
+    }
+}
+
+impl Look {
+    /// Corner radius clamped to 0..=28 logical pixels.
+    pub fn radius(&self) -> u8 {
+        self.corner_radius.min(28)
+    }
+
+    /// Icon edge length clamped to 24..=96 logical pixels.
+    pub fn icon_px(&self) -> u8 {
+        self.icon_size.clamp(24, 96)
+    }
+
+    /// Title text scale factor, clamped to 0.70..=1.60.
+    pub fn title_factor(&self) -> f32 {
+        self.title_scale.clamp(70, 160) as f32 / 100.0
+    }
+
+    /// Label text scale factor, clamped to 0.70..=1.60.
+    pub fn label_factor(&self) -> f32 {
+        self.label_scale.clamp(70, 160) as f32 / 100.0
+    }
 }
 
 impl Fence {
@@ -241,6 +323,7 @@ impl Fence {
             height,
             collapsed: false,
             color: color.to_string(),
+            opacity: None,
             locked: false,
             auto_category: None,
             items: Vec::new(),
@@ -273,6 +356,9 @@ pub struct Config {
     /// Panel opacity override (0..=255) for every fence; `None` uses each color's own alpha.
     #[serde(default)]
     pub opacity: Option<u8>,
+    /// Appearance of all fences: corner radius, shadow, sheen, icon and text sizes.
+    #[serde(default)]
+    pub look: Look,
     #[serde(default)]
     pub next_id: u64,
 }
@@ -288,6 +374,7 @@ impl Default for Config {
             free_positions: BTreeMap::new(),
             disabled_categories: Vec::new(),
             opacity: None,
+            look: Look::default(),
             next_id: 1,
         }
     }
@@ -436,6 +523,15 @@ impl Config {
         match self.opacity {
             Some(a) => a.clamp(32, 255),
             None => color_alpha(color),
+        }
+    }
+
+    /// Panel opacity for a fence: its own override, else the global override, else the
+    /// color's own alpha. The result is clamped so a fence never becomes invisible.
+    pub fn fence_opacity(&self, f: &Fence) -> u8 {
+        match f.opacity {
+            Some(a) => a.clamp(32, 255),
+            None => self.panel_opacity(&f.color),
         }
     }
 
@@ -1304,5 +1400,55 @@ mod tests {
         assert_eq!(cfg.panel_opacity("blue"), 160);
         cfg.opacity = Some(0);
         assert_eq!(cfg.panel_opacity("blue"), 32);
+    }
+
+    #[test]
+    fn fence_opacity_prefers_the_fence_override_over_the_global_one() {
+        let mut cfg = Config::default();
+        let mut f = Fence::new_empty(1, "T", 0, 0, 300, 200, "blue");
+        assert_eq!(cfg.fence_opacity(&f), DEFAULT_ALPHA);
+        cfg.opacity = Some(160);
+        assert_eq!(cfg.fence_opacity(&f), 160);
+        f.opacity = Some(200);
+        assert_eq!(cfg.fence_opacity(&f), 200);
+        f.opacity = Some(0);
+        assert_eq!(cfg.fence_opacity(&f), 32);
+    }
+
+    #[test]
+    fn old_configs_get_the_default_look() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"version":1,"fences":[],"opacity":128}"#).unwrap();
+        assert_eq!(cfg.look, Look::default());
+        assert_eq!(
+            (
+                cfg.look.corner_radius,
+                cfg.look.icon_size,
+                cfg.look.title_scale,
+                cfg.look.label_scale
+            ),
+            (12, 48, 100, 100)
+        );
+        assert!(cfg.look.shadow && cfg.look.sheen && cfg.look.center_title && cfg.look.show_labels);
+        // Out-of-range values are clamped by the accessors used by the renderer.
+        let wild = Look {
+            corner_radius: 99,
+            shadow: false,
+            sheen: false,
+            icon_size: 4,
+            title_scale: 200,
+            label_scale: 10,
+            center_title: false,
+            show_labels: false,
+        };
+        assert_eq!(wild.radius(), 28);
+        assert_eq!(wild.icon_px(), 24);
+        assert_eq!(wild.title_factor(), 1.6);
+        assert_eq!(wild.label_factor(), 0.7);
+        let big_icon = Look {
+            icon_size: 150,
+            ..Look::default()
+        };
+        assert_eq!(big_icon.icon_px(), 96);
     }
 }

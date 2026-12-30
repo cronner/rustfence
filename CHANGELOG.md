@@ -4,6 +4,24 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.4] - 2026-12-30
+
+### Tilføjet
+
+- **Udseende-indstillinger** i indstillingsvinduet (gruppen «Appearance»): panel-gennemsigtighed
+  (100 % ned til 30 %), hjørner (firkantede til runde), ikonstørrelse (32–64 px), titel- og
+  etiketstørrelse, om titlen skal være centreret, om der skal være skygge og glas-glans, og om
+  ikonetiketter skal vises. «Reset appearance» sætter alt tilbage til standard.
+- **Egen gennemsigtighed pr. ramme** («Fence opacity»): følg standarden, eller vælg en anden
+  værdi for den valgte ramme.
+- **Lock all** og **Unlock all** i indstillingsvinduet. Afkrydsningsfeltet for én ramme hedder nu
+  «Locked (no move or resize)».
+- `rustfence-cli fence update --opacity N|default` og `opacity` i MCP-værktøjet `update_fence`.
+
+### Ændret
+
+- Gennemsigtighedslisten har flere trin: 100, 90, 80, 70, 60, 50, 40 og 30 %.
+
 ## [2026.12.3] - 2026-12-30
 
 ### Rettet

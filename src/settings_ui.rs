@@ -54,6 +54,18 @@ const ID_OPACITY_COMBO: i32 = 115;
 const ID_AUTO_ORGANIZE: i32 = 116;
 const ID_OPEN_FOLDER: i32 = 117;
 const ID_CLOSE: i32 = 118;
+const ID_LOCK_ALL: i32 = 119;
+const ID_UNLOCK_ALL: i32 = 120;
+const ID_FENCE_OPACITY_COMBO: i32 = 121;
+const ID_RADIUS_COMBO: i32 = 122;
+const ID_ICON_SIZE_COMBO: i32 = 123;
+const ID_TITLE_SIZE_COMBO: i32 = 124;
+const ID_LABEL_SIZE_COMBO: i32 = 125;
+const ID_SHADOW: i32 = 126;
+const ID_SHEEN: i32 = 127;
+const ID_CENTER_TITLE: i32 = 128;
+const ID_SHOW_LABELS: i32 = 129;
+const ID_RESET_LOOK: i32 = 130;
 
 /// The colors offered in the color box: the model's palette plus the classic teal glass.
 fn color_choices() -> Vec<(&'static str, String)> {
@@ -65,17 +77,54 @@ fn color_choices() -> Vec<(&'static str, String)> {
     v
 }
 
-/// Panel opacity choices; `None` keeps each color's own alpha.
-const OPACITY_LABELS: [&str; 6] = [
+/// Panel opacity choices for all fences; `None` keeps each color's own alpha.
+const OPACITY_LABELS: [&str; 9] = [
     "Color default",
-    "Solid (100 %)",
+    "100 %",
     "90 %",
-    "75 %",
+    "80 %",
+    "70 %",
     "60 %",
-    "45 %",
+    "50 %",
+    "40 %",
+    "30 %",
 ];
-const OPACITY_VALUES: [Option<u8>; 6] =
-    [None, Some(255), Some(230), Some(191), Some(153), Some(115)];
+const OPACITY_VALUES: [Option<u8>; 9] = [
+    None,
+    Some(255),
+    Some(230),
+    Some(204),
+    Some(179),
+    Some(153),
+    Some(128),
+    Some(102),
+    Some(77),
+];
+
+/// Per-fence opacity choices; `None` follows the global opacity setting.
+const FENCE_OPACITY_LABELS: [&str; 9] = [
+    "Use default",
+    "100 %",
+    "90 %",
+    "80 %",
+    "70 %",
+    "60 %",
+    "50 %",
+    "40 %",
+    "30 %",
+];
+
+/// Corner radius choices in logical pixels.
+const CORNER_LABELS: [&str; 5] = ["Square", "Small", "Medium", "Large", "Round"];
+const CORNER_VALUES: [u8; 5] = [0, 6, 12, 18, 24];
+
+/// Icon edge length choices in logical pixels.
+const ICON_LABELS: [&str; 5] = ["32 px", "40 px", "48 px", "56 px", "64 px"];
+const ICON_VALUES: [u8; 5] = [32, 40, 48, 56, 64];
+
+/// Text size choices in percent of the default.
+const TEXT_LABELS: [&str; 4] = ["Small", "Normal", "Large", "Extra large"];
+const TEXT_VALUES: [u8; 4] = [85, 100, 115, 130];
 
 #[derive(Default, Clone)]
 struct UiState {
@@ -102,6 +151,7 @@ struct FenceRow {
 struct FenceDetails {
     title: String,
     color: String,
+    opacity: Option<u8>,
     locked: bool,
     collapsed: bool,
     /// (item key, display name) for the icons in the fence.
@@ -117,6 +167,14 @@ struct Snapshot {
     hide_icons: bool,
     double_click: bool,
     opacity: Option<u8>,
+    corner_radius: u8,
+    icon_size: u8,
+    title_scale: u8,
+    label_scale: u8,
+    shadow: bool,
+    sheen: bool,
+    center_title: bool,
+    show_labels: bool,
 }
 
 fn register_class() {
@@ -214,13 +272,19 @@ pub fn open() {
     register_class();
     let center = win::primary_work_area();
     let dpi = win::dpi_for_point(center.x + center.w / 2, center.y + center.h / 2);
-    let s = (dpi as f32 / 96.0).clamp(1.0, 4.0);
+    // Scale with the monitor, but shrink a little when the work area is too small for the
+    // whole window, so the bottom controls never end up off-screen.
+    let s = (dpi as f32 / 96.0)
+        .clamp(1.0, 4.0)
+        .min((center.h - 24).max(1) as f32 / 736.0)
+        .min((center.w - 24).max(1) as f32 / 860.0)
+        .max(0.6);
     let px = |v: f32| (v * s).round() as i32;
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let ex_style = WS_EX_APPWINDOW;
     let client_w = px(860.0);
-    let client_h = px(516.0);
+    let client_h = px(736.0);
     // SAFETY: all handles created below belong to the window and are released with it.
     unsafe {
         let mut rc = RECT {
@@ -251,7 +315,7 @@ pub fn open() {
         ) else {
             return;
         };
-        create_controls(hwnd, s, dpi);
+        create_controls(hwnd, s, (s * 96.0).round() as u32);
         app::try_with_app(|app| app.settings = Some(hwnd));
         refresh(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -437,103 +501,191 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
     };
     let c = Ctl { parent: hwnd, font };
 
-    // Left: the fences.
-    c.group("Fences", (px(12.0), px(10.0), px(418.0), px(332.0)));
-    c.listbox(ID_FENCE_LIST, (px(22.0), px(32.0), px(398.0), px(170.0)));
+    // Left: the fences and their own settings.
+    c.group("Fences", (px(12.0), px(10.0), px(418.0), px(386.0)));
+    c.listbox(ID_FENCE_LIST, (px(22.0), px(32.0), px(398.0), px(152.0)));
     c.button(
         ID_NEW_FENCE,
         "New fence",
-        (px(22.0), px(208.0), px(104.0), px(28.0)),
+        (px(22.0), px(192.0), px(96.0), px(28.0)),
     );
     c.button(
         ID_DELETE_FENCE,
         "Delete fence",
-        (px(132.0), px(208.0), px(96.0), px(28.0)),
+        (px(124.0), px(192.0), px(96.0), px(28.0)),
     );
-    c.label("Name:", (px(22.0), px(251.0), px(46.0), px(20.0)));
-    c.edit(ID_NAME_EDIT, (px(70.0), px(247.0), px(250.0), px(25.0)));
+    c.button(
+        ID_LOCK_ALL,
+        "Lock all",
+        (px(226.0), px(192.0), px(92.0), px(28.0)),
+    );
+    c.button(
+        ID_UNLOCK_ALL,
+        "Unlock all",
+        (px(324.0), px(192.0), px(94.0), px(28.0)),
+    );
+    c.label("Name:", (px(22.0), px(234.0), px(46.0), px(20.0)));
+    c.edit(ID_NAME_EDIT, (px(70.0), px(230.0), px(250.0), px(25.0)));
     c.default_button(
         ID_APPLY_NAME,
         "Apply",
-        (px(326.0), px(245.0), px(94.0), px(28.0)),
+        (px(326.0), px(228.0), px(94.0), px(28.0)),
     );
-    c.label("Color:", (px(22.0), px(290.0), px(46.0), px(20.0)));
-    c.combobox(ID_COLOR_COMBO, (px(70.0), px(286.0), px(170.0), px(200.0)));
-    c.checkbox(
-        ID_LOCKED,
-        "Locked",
-        (px(254.0), px(290.0), px(78.0), px(22.0)),
-    );
-    c.checkbox(
-        ID_ROLLED,
-        "Rolled up",
-        (px(334.0), px(290.0), px(92.0), px(22.0)),
-    );
+    c.label("Color:", (px(22.0), px(273.0), px(46.0), px(20.0)));
+    c.combobox(ID_COLOR_COMBO, (px(70.0), px(269.0), px(170.0), px(200.0)));
     if let Some(combo) = ctl(hwnd, ID_COLOR_COMBO) {
         for (_, label) in color_choices() {
             combo_add(combo, &label);
         }
     }
+    c.label("Fence opacity:", (px(22.0), px(311.0), px(84.0), px(20.0)));
+    c.combobox(
+        ID_FENCE_OPACITY_COMBO,
+        (px(110.0), px(307.0), px(120.0), px(200.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_FENCE_OPACITY_COMBO) {
+        for label in FENCE_OPACITY_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.checkbox(
+        ID_LOCKED,
+        "Locked (no move or resize)",
+        (px(22.0), px(342.0), px(200.0), px(22.0)),
+    );
+    c.checkbox(
+        ID_ROLLED,
+        "Rolled up",
+        (px(240.0), px(342.0), px(104.0), px(22.0)),
+    );
 
     // Right: the icons in the selected fence.
     c.group(
         "Icons in the selected fence",
-        (px(442.0), px(10.0), px(406.0), px(332.0)),
+        (px(442.0), px(10.0), px(406.0), px(386.0)),
     );
-    c.listbox(ID_ITEM_LIST, (px(452.0), px(32.0), px(386.0), px(178.0)));
+    c.listbox(ID_ITEM_LIST, (px(452.0), px(32.0), px(386.0), px(230.0)));
     c.button(
         ID_TO_DESKTOP,
         "Move to desktop",
-        (px(452.0), px(218.0), px(132.0), px(28.0)),
+        (px(452.0), px(270.0), px(132.0), px(28.0)),
     );
-    c.label("Add icon:", (px(452.0), px(263.0), px(66.0), px(20.0)));
-    c.combobox(ID_ADD_COMBO, (px(522.0), px(259.0), px(208.0), px(240.0)));
+    c.label("Add icon:", (px(452.0), px(314.0), px(66.0), px(20.0)));
+    c.combobox(ID_ADD_COMBO, (px(522.0), px(310.0), px(208.0), px(240.0)));
     c.button(
         ID_ADD_ITEM,
         "Add",
-        (px(738.0), px(257.0), px(100.0), px(28.0)),
+        (px(738.0), px(308.0), px(100.0), px(28.0)),
     );
     c.label(
         "Tip: drag icons between fences on the desktop to reorder them.",
-        (px(452.0), px(303.0), px(386.0), px(18.0)),
+        (px(452.0), px(346.0), px(386.0), px(18.0)),
     );
 
-    // Bottom: desktop options.
-    c.group("Desktop", (px(12.0), px(350.0), px(836.0), px(136.0)));
-    c.checkbox(
-        ID_HIDE_ICONS,
-        "Hide the Windows desktop icons while RustFence runs",
-        (px(26.0), px(374.0), px(520.0), px(22.0)),
-    );
-    c.checkbox(
-        ID_DOUBLE_CLICK,
-        "Double-click the empty desktop to show or hide the fences",
-        (px(26.0), px(398.0), px(520.0), px(22.0)),
-    );
-    c.label("Panel opacity:", (px(26.0), px(429.0), px(92.0), px(20.0)));
+    // Middle: how all fences look.
+    c.group("Appearance", (px(12.0), px(406.0), px(836.0), px(152.0)));
+    c.label("Panel opacity:", (px(26.0), px(433.0), px(86.0), px(20.0)));
     c.combobox(
         ID_OPACITY_COMBO,
-        (px(126.0), px(425.0), px(140.0), px(200.0)),
+        (px(114.0), px(429.0), px(120.0), px(200.0)),
     );
     if let Some(combo) = ctl(hwnd, ID_OPACITY_COMBO) {
         for label in OPACITY_LABELS {
             combo_add(combo, label);
         }
     }
+    c.label("Corners:", (px(266.0), px(433.0), px(48.0), px(20.0)));
+    c.combobox(
+        ID_RADIUS_COMBO,
+        (px(316.0), px(429.0), px(120.0), px(200.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_RADIUS_COMBO) {
+        for label in CORNER_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.label("Icon size:", (px(480.0), px(433.0), px(56.0), px(20.0)));
+    c.combobox(
+        ID_ICON_SIZE_COMBO,
+        (px(538.0), px(429.0), px(110.0), px(200.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_ICON_SIZE_COMBO) {
+        for label in ICON_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.label("Title size:", (px(26.0), px(471.0), px(62.0), px(20.0)));
+    c.combobox(
+        ID_TITLE_SIZE_COMBO,
+        (px(90.0), px(467.0), px(120.0), px(200.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_TITLE_SIZE_COMBO) {
+        for label in TEXT_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.label("Label size:", (px(266.0), px(471.0), px(62.0), px(20.0)));
+    c.combobox(
+        ID_LABEL_SIZE_COMBO,
+        (px(330.0), px(467.0), px(120.0), px(200.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_LABEL_SIZE_COMBO) {
+        for label in TEXT_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.checkbox(
+        ID_CENTER_TITLE,
+        "Center title",
+        (px(480.0), px(469.0), px(140.0), px(22.0)),
+    );
+    c.checkbox(
+        ID_SHADOW,
+        "Drop shadow",
+        (px(26.0), px(509.0), px(120.0), px(22.0)),
+    );
+    c.checkbox(
+        ID_SHEEN,
+        "Glass sheen",
+        (px(156.0), px(509.0), px(120.0), px(22.0)),
+    );
+    c.checkbox(
+        ID_SHOW_LABELS,
+        "Show icon labels",
+        (px(286.0), px(509.0), px(150.0), px(22.0)),
+    );
+    c.button(
+        ID_RESET_LOOK,
+        "Reset appearance",
+        (px(688.0), px(505.0), px(146.0), px(28.0)),
+    );
+
+    // Bottom: desktop options.
+    c.group("Desktop", (px(12.0), px(568.0), px(836.0), px(124.0)));
+    c.checkbox(
+        ID_HIDE_ICONS,
+        "Hide the Windows desktop icons while RustFence runs",
+        (px(26.0), px(593.0), px(560.0), px(22.0)),
+    );
+    c.checkbox(
+        ID_DOUBLE_CLICK,
+        "Double-click the empty desktop to show or hide the fences",
+        (px(26.0), px(617.0), px(560.0), px(22.0)),
+    );
     c.button(
         ID_AUTO_ORGANIZE,
         "Auto-organize all icons",
-        (px(26.0), px(452.0), px(166.0), px(28.0)),
+        (px(26.0), px(642.0), px(166.0), px(28.0)),
     );
     c.button(
         ID_OPEN_FOLDER,
         "Open settings folder",
-        (px(200.0), px(452.0), px(150.0), px(28.0)),
+        (px(200.0), px(642.0), px(150.0), px(28.0)),
     );
     c.button(
         ID_CLOSE,
         "Close",
-        (px(748.0), px(452.0), px(90.0), px(28.0)),
+        (px(748.0), px(642.0), px(90.0), px(28.0)),
     );
 
     c.label(
@@ -542,7 +694,7 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
             env!("CARGO_PKG_VERSION"),
             " — changes are saved automatically"
         ),
-        (px(14.0), px(492.0), px(500.0), px(18.0)),
+        (px(14.0), px(706.0), px(500.0), px(18.0)),
     );
 }
 
@@ -582,12 +734,14 @@ fn build_snapshot(app: &App, wanted: Option<u64>) -> Snapshot {
         FenceDetails {
             title: f.title.clone(),
             color: f.color.clone(),
+            opacity: f.opacity,
             locked: f.locked,
             collapsed: f.collapsed,
             items,
             add,
         }
     });
+    let look = &app.cfg.look;
     Snapshot {
         fences,
         selected,
@@ -595,6 +749,14 @@ fn build_snapshot(app: &App, wanted: Option<u64>) -> Snapshot {
         hide_icons: app.cfg.hide_desktop_icons,
         double_click: app.cfg.double_click_peek,
         opacity: app.cfg.opacity,
+        corner_radius: look.corner_radius,
+        icon_size: look.icon_size,
+        title_scale: look.title_scale,
+        label_scale: look.label_scale,
+        shadow: look.shadow,
+        sheen: look.sheen,
+        center_title: look.center_title,
+        show_labels: look.show_labels,
     }
 }
 
@@ -605,6 +767,24 @@ fn opacity_index(v: Option<u8>) -> usize {
             .min_by_key(|i| (OPACITY_VALUES[*i].unwrap_or(0) as i32 - a as i32).abs())
             .unwrap_or(0),
     }
+}
+
+/// Index in the per-fence opacity box: `None` (use default) is the first entry.
+fn fence_opacity_index(v: Option<u8>) -> usize {
+    match v {
+        None => 0,
+        Some(a) => opacity_index(Some(a)),
+    }
+}
+
+/// Index of the value in `values` closest to `v`, for the look dropdown boxes.
+fn nearest_index(values: &[u8], v: u8) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, x)| (**x as i32 - v as i32).abs())
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 fn focus_name_edit(hwnd: HWND) {
@@ -717,6 +897,14 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
             Some(LPARAM(0)),
         );
     }
+    if let Some(combo) = ctl(hwnd, ID_FENCE_OPACITY_COMBO) {
+        let idx = snap
+            .details
+            .as_ref()
+            .map(|d| fence_opacity_index(d.opacity))
+            .unwrap_or(0);
+        let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+    }
     let (locked, rolled) = snap
         .details
         .as_ref()
@@ -732,6 +920,7 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
         ID_NAME_EDIT,
         ID_APPLY_NAME,
         ID_COLOR_COMBO,
+        ID_FENCE_OPACITY_COMBO,
         ID_LOCKED,
         ID_ROLLED,
         ID_DELETE_FENCE,
@@ -768,6 +957,10 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
     for (id, on) in [
         (ID_HIDE_ICONS, snap.hide_icons),
         (ID_DOUBLE_CLICK, snap.double_click),
+        (ID_SHADOW, snap.shadow),
+        (ID_SHEEN, snap.sheen),
+        (ID_CENTER_TITLE, snap.center_title),
+        (ID_SHOW_LABELS, snap.show_labels),
     ] {
         if let Some(c) = ctl(hwnd, id) {
             let _ = SendMessageW(
@@ -781,6 +974,28 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
     if let Some(combo) = ctl(hwnd, ID_OPACITY_COMBO) {
         let idx = opacity_index(snap.opacity);
         let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+    }
+    for (id, idx) in [
+        (
+            ID_RADIUS_COMBO,
+            nearest_index(&CORNER_VALUES, snap.corner_radius),
+        ),
+        (
+            ID_ICON_SIZE_COMBO,
+            nearest_index(&ICON_VALUES, snap.icon_size),
+        ),
+        (
+            ID_TITLE_SIZE_COMBO,
+            nearest_index(&TEXT_VALUES, snap.title_scale),
+        ),
+        (
+            ID_LABEL_SIZE_COMBO,
+            nearest_index(&TEXT_VALUES, snap.label_scale),
+        ),
+    ] {
+        if let Some(combo) = ctl(hwnd, id) {
+            let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+        }
     }
 }
 
@@ -845,7 +1060,7 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
             let effects = app::try_with_app(|app| {
                 let area = app::default_area(app);
                 let dpi = win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2);
-                let m = Metrics::new(dpi as f32 / 96.0);
+                let m = Metrics::with_look(dpi as f32 / 96.0, &app.cfg.look);
                 let w = 3 * m.cell_w + 2 * m.pad_x;
                 let h = m.title_h + m.pad_top + 2 * m.cell_h + m.pad_bottom;
                 let id = app.cfg.new_fence_at(
@@ -870,7 +1085,7 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
                 };
                 let area = app::default_area(app);
                 let dpi = win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2);
-                let m = Metrics::new(dpi as f32 / 96.0);
+                let m = Metrics::with_look(dpi as f32 / 96.0, &app.cfg.look);
                 if !app.cfg.remove_fence(id, &app.items, &area, &m) {
                     return Vec::new();
                 }
@@ -976,6 +1191,41 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
             .unwrap_or_default();
             app::run_effects(effects);
         }
+        ID_LOCK_ALL | ID_UNLOCK_ALL if code == BN_CLICKED => {
+            let locked = id == ID_LOCK_ALL;
+            let effects = app::try_with_app(|app| {
+                let mut changed = false;
+                for f in &mut app.cfg.fences {
+                    changed |= f.locked != locked;
+                    f.locked = locked;
+                }
+                if changed {
+                    vec![Effect::SaveConfig, Effect::RedrawAll]
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+            app::run_effects(effects);
+            refresh(hwnd);
+        }
+        ID_FENCE_OPACITY_COMBO if code == CBN_SELCHANGE => {
+            let Some(value) = combo_sel(hwnd, ID_FENCE_OPACITY_COMBO)
+                .and_then(|i| OPACITY_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            apply_to_selected(hwnd, |app, id| {
+                let Some(f) = app.cfg.find_mut(id) else {
+                    return Vec::new();
+                };
+                if f.opacity == value {
+                    return Vec::new();
+                }
+                f.opacity = value;
+                vec![Effect::SaveConfig, Effect::Redraw(id)]
+            });
+        }
         ID_OPACITY_COMBO if code == CBN_SELCHANGE => {
             let Some(value) =
                 combo_sel(hwnd, ID_OPACITY_COMBO).and_then(|i| OPACITY_VALUES.get(i).copied())
@@ -992,11 +1242,101 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
             .unwrap_or_default();
             app::run_effects(effects);
         }
+        ID_RADIUS_COMBO if code == CBN_SELCHANGE => {
+            let Some(v) =
+                combo_sel(hwnd, ID_RADIUS_COMBO).and_then(|i| CORNER_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if l.corner_radius == v {
+                    return false;
+                }
+                l.corner_radius = v;
+                true
+            });
+        }
+        ID_ICON_SIZE_COMBO if code == CBN_SELCHANGE => {
+            let Some(v) =
+                combo_sel(hwnd, ID_ICON_SIZE_COMBO).and_then(|i| ICON_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if l.icon_size == v {
+                    return false;
+                }
+                l.icon_size = v;
+                true
+            });
+        }
+        ID_TITLE_SIZE_COMBO if code == CBN_SELCHANGE => {
+            let Some(v) =
+                combo_sel(hwnd, ID_TITLE_SIZE_COMBO).and_then(|i| TEXT_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if l.title_scale == v {
+                    return false;
+                }
+                l.title_scale = v;
+                true
+            });
+        }
+        ID_LABEL_SIZE_COMBO if code == CBN_SELCHANGE => {
+            let Some(v) =
+                combo_sel(hwnd, ID_LABEL_SIZE_COMBO).and_then(|i| TEXT_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if l.label_scale == v {
+                    return false;
+                }
+                l.label_scale = v;
+                true
+            });
+        }
+        ID_SHADOW | ID_SHEEN | ID_CENTER_TITLE | ID_SHOW_LABELS if code == BN_CLICKED => {
+            update_look(hwnd, |l| {
+                match id {
+                    ID_SHADOW => l.shadow = !l.shadow,
+                    ID_SHEEN => l.sheen = !l.sheen,
+                    ID_CENTER_TITLE => l.center_title = !l.center_title,
+                    _ => l.show_labels = !l.show_labels,
+                }
+                true
+            });
+        }
+        ID_RESET_LOOK if code == BN_CLICKED => {
+            let effects = app::try_with_app(|app| {
+                let defaults = model::Look::default();
+                let mut changed = false;
+                if app.cfg.look != defaults {
+                    app.cfg.look = defaults;
+                    changed = true;
+                }
+                // Panel opacity is the first control in the group, so reset it too.
+                if app.cfg.opacity.is_some() {
+                    app.cfg.opacity = None;
+                    changed = true;
+                }
+                if changed {
+                    vec![Effect::SaveConfig, Effect::RedrawAll]
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+            app::run_effects(effects);
+            refresh(hwnd);
+        }
         ID_AUTO_ORGANIZE if code == BN_CLICKED => {
             let effects = app::try_with_app(|app| {
                 let area = app::default_area(app);
                 let dpi = win::dpi_for_point(area.x + area.w / 2, area.y + area.h / 2);
-                let m = Metrics::new(dpi as f32 / 96.0);
+                let m = Metrics::with_look(dpi as f32 / 96.0, &app.cfg.look);
                 app.cfg.disabled_categories.clear();
                 app.cfg.auto_organize(&app.items, &area, &m);
                 vec![Effect::SaveConfig, Effect::SyncWindows]
@@ -1023,6 +1363,19 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
         }
         _ => {}
     }
+}
+
+/// Change the shared look settings, save, repaint every fence and refresh the window.
+fn update_look(hwnd: HWND, f: impl FnOnce(&mut model::Look) -> bool) {
+    let effects = app::try_with_app(|app| {
+        if !f(&mut app.cfg.look) {
+            return Vec::new();
+        }
+        vec![Effect::SaveConfig, Effect::RedrawAll]
+    })
+    .unwrap_or_default();
+    app::run_effects(effects);
+    refresh(hwnd);
 }
 
 /// Run `f` on the selected fence, then run its effects and refresh the window.
@@ -1083,8 +1436,27 @@ mod tests {
             assert_eq!(opacity_index(*v), i);
         }
         assert_eq!(opacity_index(Some(228)), 2);
-        assert_eq!(opacity_index(Some(100)), 5);
+        assert_eq!(opacity_index(Some(100)), 7);
         assert!(OPACITY_VALUES[opacity_index(Some(250))].unwrap() >= 230);
+        assert_eq!(fence_opacity_index(None), 0);
+        assert_eq!(fence_opacity_index(Some(204)), 3);
+    }
+
+    #[test]
+    fn look_boxes_pick_the_nearest_choice() {
+        for (i, v) in CORNER_VALUES.iter().enumerate() {
+            assert_eq!(nearest_index(&CORNER_VALUES, *v), i);
+        }
+        for (i, v) in ICON_VALUES.iter().enumerate() {
+            assert_eq!(nearest_index(&ICON_VALUES, *v), i);
+        }
+        for (i, v) in TEXT_VALUES.iter().enumerate() {
+            assert_eq!(nearest_index(&TEXT_VALUES, *v), i);
+        }
+        assert_eq!(nearest_index(&CORNER_VALUES, 0), 0);
+        assert_eq!(nearest_index(&CORNER_VALUES, 99), 4);
+        assert_eq!(nearest_index(&TEXT_VALUES, 95), 1);
+        assert_eq!(nearest_index(&ICON_VALUES, 46), 2);
     }
 
     #[test]

@@ -41,7 +41,7 @@ const COMMANDS: [(&str, &str); 14] = [
         "",
     ),
     (
-        "fence update <fence> [--title T] [--color C] [--x N] [--y N] [--width N] [--height N] [--rect X,Y,W,H] [--locked|--unlocked] [--collapsed|--expanded]",
+        "fence update <fence> [--title T] [--color C] [--opacity N|default] [--x N] [--y N] [--width N] [--height N] [--rect X,Y,W,H] [--locked|--unlocked] [--collapsed|--expanded]",
         "",
     ),
     ("fence delete <fence>", ""),
@@ -199,13 +199,24 @@ fn fence_ref(s: &str) -> Value {
     }
 }
 
-/// Read --title, --color, --x, --y, --width, --height, --rect, --locked/--collapsed flags.
+/// Read --title, --color, --opacity, --x, --y, --width, --height, --rect and the
+/// --locked/--collapsed flags.
 fn fence_fields(opts: &Opts, args: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(t) = opts.val("title") {
         args.insert("title".into(), json!(t));
     }
     if let Some(c) = opts.val("color") {
         args.insert("color".into(), json!(c));
+    }
+    if let Some(o) = opts.val("opacity") {
+        if o.eq_ignore_ascii_case("default") || o.eq_ignore_ascii_case("none") {
+            args.insert("opacity".into(), Value::Null);
+        } else {
+            let n: u8 = o
+                .parse()
+                .map_err(|_| "--opacity needs a number 0-255 or \"default\"".to_string())?;
+            args.insert("opacity".into(), json!(n));
+        }
     }
     let (mut x, mut y, mut w, mut h) = (
         opts.num("x")?,
@@ -338,7 +349,9 @@ fn build_action(rest: &[String]) -> Result<Action, String> {
                 "update" => {
                     check_opts(
                         &opts,
-                        &["title", "color", "x", "y", "width", "height", "rect"],
+                        &[
+                            "title", "color", "opacity", "x", "y", "width", "height", "rect",
+                        ],
                         &["locked", "unlocked", "collapsed", "expanded"],
                     )?;
                     if opts.flag("locked") && opts.flag("unlocked") {
@@ -434,8 +447,8 @@ fn build_action(rest: &[String]) -> Result<Action, String> {
     Ok(Action::Call(cmd, Value::Object(args)))
 }
 
-const VALUE_FLAGS: [&str; 11] = [
-    "title", "color", "x", "y", "width", "height", "rect", "by", "to", "slot", "fence",
+const VALUE_FLAGS: [&str; 12] = [
+    "title", "color", "opacity", "x", "y", "width", "height", "rect", "by", "to", "slot", "fence",
 ];
 const FLAG_FLAGS: [&str; 5] = ["desc", "locked", "unlocked", "collapsed", "expanded"];
 
@@ -813,13 +826,14 @@ fn tool_defs() -> Value {
         },
         {
             "name": "update_fence",
-            "description": "Change a fence: title, color, position, size, locked or collapsed.",
+            "description": "Change a fence: title, color, opacity, position, size, locked or collapsed. Set opacity to null to follow the global opacity setting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "fence": {"type": ["integer", "string"]},
                     "title": {"type": "string"},
                     "color": {"type": "string"},
+                    "opacity": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
                     "width": {"type": "integer"},
@@ -1035,6 +1049,13 @@ mod tests {
         assert_eq!(args["fence"], json!(3));
         assert_eq!(args["locked"], json!(true));
         assert_eq!(args["collapsed"], json!(false));
+        let (cmd, args) = call(&["fence", "update", "3", "--opacity", "200"]);
+        assert_eq!(cmd, "fence.update");
+        assert_eq!(args["opacity"], json!(200));
+        let (_, args) = call(&["fence", "update", "3", "--opacity", "default"]);
+        assert!(args["opacity"].is_null());
+        let (_, args) = call(&["fence", "update", "3", "--locked"]);
+        assert!(args.get("opacity").is_none());
     }
 
     #[test]
@@ -1050,6 +1071,7 @@ mod tests {
         assert!(act(&["view", "hide", "extra"]).is_err());
         assert!(act(&["view", "blink"]).is_err());
         assert!(act(&["fence", "update", "1", "--locked", "--unlocked"]).is_err());
+        assert!(act(&["fence", "update", "1", "--opacity", "nope"]).is_err());
         assert!(act(&["item", "move", "a", "--to", "1", "2"]).is_err());
         assert!(act(&["item", "move", "a"]).is_err());
         assert!(act(&["nope"]).is_err());
