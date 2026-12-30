@@ -49,9 +49,12 @@ uden installation.
 - Træk og skaler rammer med snapping til kanter og til hinanden.
 - Lås, klap sammen eller ekspander en ramme.
 - Sorter efter navn, dato, type eller størrelse.
-- `Ctrl+Alt+Space` viser rammerne foran.
+- Indstillingsvindue: klik på bakkeikonet eller vælg «Settings…» i en menu.
+- `Ctrl+Alt+Space` (eller dobbeltklik på det tomme skrivebord) viser eller skjuler rammerne.
 - RustFence skjuler Explorer-ikonerne, mens det kører, og viser dem igen, når det lukker
-  (også hvis det crasher).
+  (også hvis det crasher eller bliver dræbt).
+- Rammerne ligger som børn af Explorers skrivebordsvisning i stedet for som løse vinduer oven
+  på skrivebordet, så de ikke kæmper med andre vinduer om lagdelingen.
 - Ikon i meddelelsesområdet (bakken).
 
 ## Kommandolinje og AI
@@ -73,11 +76,16 @@ så AI-assistenter kan læse og ændre skrivebordet. Registrér den fx med:
 
 ## Indstillinger
 
+Klik på bakkeikonet (eller højreklik og vælg «Settings…»), eller kør `rustfence --settings`,
+for at åbne indstillingsvinduet. Her ændrer du rammer, ikoner og skrivebordsmuligheder med
+mus og tastatur. Ændringer gemmes med det samme.
+
 Config ligger i `%APPDATA%\RustFence\config.json`. Brug `--config <sti>` for en anden fil.
 
     rustfence --help
 
-viser alle flag, herunder `--no-hide-icons`, `--area`, `--preview`, `--restore-icons` og `--quit`.
+viser alle flag, herunder `--settings`, `--no-hide-icons`, `--area`, `--preview`,
+`--restore-icons` og `--quit`.
 
 ## Byg fra kilde
 

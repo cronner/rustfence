@@ -12,25 +12,28 @@ mod layout;
 mod model;
 mod paint;
 mod rename;
+mod settings_ui;
 mod tray;
 mod win;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
 use windows::Win32::Graphics::GdiPlus::{GdiplusShutdown, GdiplusStartup, GdiplusStartupInput};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, FindWindowW, GetMessageW, LoadIconW, MB_ICONERROR, MB_OK,
-    MSG, MessageBoxW, PostMessageW, SetTimer, TranslateMessage, WM_CLOSE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CreateWindowExW, DispatchMessageW, FindWindowW, GetMessageW, IsChild, IsDialogMessageW,
+    LoadIconW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW, SetTimer, TranslateMessage,
+    WM_CLOSE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -49,6 +52,7 @@ struct Args {
     preview: Option<PathBuf>,
     scan_dirs: Vec<PathBuf>,
     probe_icon: Option<(PathBuf, i32)>,
+    settings: bool,
     help: bool,
     version: bool,
 }
@@ -83,6 +87,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
                 ));
             }
             "--no-hide-icons" => args.no_hide_icons = true,
+            "--settings" => args.settings = true,
             "--quit" => args.quit = true,
             "--restore-icons" => args.restore_icons = true,
             "--info" => args.info = true,
@@ -120,6 +125,7 @@ fn print_help() {
            --config <path>     Use this JSON config file (default: %APPDATA%\\RustFence\\config.json)\n  \
            --area x,y,w,h      Lay out new fences inside this rectangle (default: primary monitor work area)\n  \
            --no-hide-icons     Leave Explorer's desktop icons visible while RustFence runs\n  \
+           --settings          Open the settings window (also on a running RustFence)\n  \
            --quit              Ask the running RustFence to exit\n  \
            --restore-icons     Show Explorer's desktop icons again and exit\n  \
            --info              Print desktop layer details and exit\n  \
@@ -128,7 +134,8 @@ fn print_help() {
            --probe-icon <path> [<px>]  Write the shell icon for <path> to <preview dir>\\icon-probe.bmp\n  \
            --version           Print the version and exit\n  \
            --help              Print this help and exit\n\n\
-         Shortcut while running: Ctrl+Alt+Space brings the fences to the front.\n\n\
+         While running: a click on the tray icon opens the settings; right-click shows the menu.\n\
+         Ctrl+Alt+Space shows or hides the fences. Double-click the empty desktop does the same.\n\n\
          AI and automation: rustfence-cli --help (status, fence and item commands, MCP server).\n  \
          Register an MCP client with: rustfence-cli mcp",
         env!("CARGO_PKG_VERSION")
@@ -137,7 +144,7 @@ fn print_help() {
 
 /// Last-resort handler for access violations and similar faults: show the desktop icons again.
 unsafe extern "system" fn crash_filter(_info: *const EXCEPTION_POINTERS) -> i32 {
-    desktop::restore_hidden_defview_now();
+    desktop::restore_hidden_icons_now();
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -162,8 +169,8 @@ fn print_info(args: &Args) {
     let layer = desktop::inspect();
     match &layer {
         Some(l) => println!(
-            "desktop layer: progman=0x{:X} defview=0x{:X} host=0x{:X}",
-            l.progman, l.defview, l.host
+            "desktop layer: progman=0x{:X} defview=0x{:X} list=0x{:X}",
+            l.progman, l.defview, l.list
         ),
         None => println!("desktop layer: not found"),
     }
@@ -239,6 +246,20 @@ fn ping_existing() -> bool {
     false
 }
 
+/// Ask a running RustFence to open its settings window.
+fn post_settings() -> bool {
+    // SAFETY: plain window lookup and post to the found window.
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("RustFenceHost"), w!("RustFence Host"))
+            && !h.0.is_null()
+        {
+            let _ = PostMessageW(Some(h), app::WM_SETTINGS, WPARAM(0), LPARAM(0));
+            return true;
+        }
+    }
+    false
+}
+
 fn send_quit() -> i32 {
     // SAFETY: plain window lookup and post.
     unsafe {
@@ -252,6 +273,44 @@ fn send_quit() -> i32 {
                 1
             }
         }
+    }
+}
+
+/// Wait for the main process to end, then show Explorer's icon list again. Runs as a small
+/// separate process so it still works when RustFence is killed hard.
+fn run_guard(pid: u32) {
+    // SAFETY: opens a handle to wait on; harmless when the process is already gone.
+    unsafe {
+        if pid != 0
+            && let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+        {
+            let _ = WaitForSingleObject(p, INFINITE);
+            let _ = CloseHandle(p);
+        }
+    }
+    for _ in 0..20 {
+        // A new RustFence instance keeps the icons hidden: do nothing then.
+        // SAFETY: plain window lookup.
+        let running = unsafe { FindWindowW(w!("RustFenceHost"), w!("RustFence Host")) }
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        if running || desktop::restore_icons() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Start the guard process that shows Explorer's icons again if this process is killed.
+fn spawn_guard() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("--guard")
+            .arg(std::process::id().to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
@@ -270,6 +329,12 @@ fn error_box(message: &str) {
 }
 
 fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("--guard") {
+        let pid = raw.get(1).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+        run_guard(pid);
+        std::process::exit(0);
+    }
     std::process::exit(real_main());
 }
 
@@ -286,6 +351,7 @@ fn real_main() -> i32 {
         || args.restore_icons
         || args.quit
         || args.info
+        || args.settings
         || args.probe_icon.is_some()
         || args.preview.is_some()
     {
@@ -346,16 +412,23 @@ fn real_main() -> i32 {
     // SAFETY: `GetLastError` reads the status of the `CreateMutexW` call right above.
     let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_running {
-        // Another instance owns the mutex. Give it a moment to create its host window so it
-        // can show its fences, then exit: a second full instance must never start.
+        // Another instance owns the mutex. Give it a moment to create its host window, then
+        // ask it to show its fences (`--settings`: open the settings window) and exit: a
+        // second full instance must never start.
         for _ in 0..20 {
-            if ping_existing() {
+            let sent = if args.settings {
+                post_settings()
+            } else {
+                ping_existing()
+            };
+            if sent {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         return 0;
     }
+    spawn_guard();
 
     // SAFETY: process-wide setup calls made before any window exists.
     unsafe {
@@ -379,7 +452,7 @@ fn real_main() -> i32 {
     // If RustFence dies from a panic or an unhandled exception, put Explorer's icons back.
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        desktop::restore_hidden_defview_now();
+        desktop::restore_hidden_icons_now();
         previous_hook(info);
     }));
     // SAFETY: installs a process-wide filter that only calls ShowWindow on a stored handle.
@@ -391,6 +464,7 @@ fn real_main() -> i32 {
     rename::register_class();
 
     let config_path = resolve_config_path(&args);
+    let first_run = !config_path.exists();
     let config_dir = config_path
         .parent()
         .map(|p| p.to_path_buf())
@@ -446,7 +520,7 @@ fn real_main() -> i32 {
         error_box("Could not find the Windows desktop window.");
         return 1;
     };
-    let overlay = app::create_overlay(layer.host_window());
+    let overlay = app::create_overlay(layer.defview_window());
 
     let state = app::App::new(
         cfg,
@@ -471,11 +545,26 @@ fn real_main() -> i32 {
     }
     app::set_tray_added(tray_ok);
     app::register_hotkey(top);
+    if args.settings || first_run {
+        // SAFETY: posts a message to our own window; the loop below handles it.
+        unsafe {
+            let _ = PostMessageW(Some(top), app::WM_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+    }
 
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for this thread's windows.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            // The settings window behaves as a dialog: Tab, arrow keys, Enter and Esc.
+            if let Some(settings) = app::try_with_app(|a| a.settings)
+                .and_then(|s| s)
+                .filter(|h| !h.0.is_null())
+                && (msg.hwnd == settings || IsChild(settings, msg.hwnd).as_bool())
+                && IsDialogMessageW(settings, &msg).as_bool()
+            {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -551,7 +640,7 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             scroll: 0,
             m,
             accent: model::color_rgb(&f.color),
-            alpha: model::color_alpha(&f.color),
+            alpha: cfg.panel_opacity(&f.color),
         };
         let Some((w, h, pixels)) = paint::render_fence_preview(&p, 0x2B2F52) else {
             println!("fence {}: render failed", f.id);

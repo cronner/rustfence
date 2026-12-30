@@ -270,6 +270,9 @@ pub struct Config {
     /// Auto categories the user removed; auto-organize does not recreate them.
     #[serde(default)]
     pub disabled_categories: Vec<String>,
+    /// Panel opacity override (0..=255) for every fence; `None` uses each color's own alpha.
+    #[serde(default)]
+    pub opacity: Option<u8>,
     #[serde(default)]
     pub next_id: u64,
 }
@@ -284,6 +287,7 @@ impl Default for Config {
             desktop_icons: Vec::new(),
             free_positions: BTreeMap::new(),
             disabled_categories: Vec::new(),
+            opacity: None,
             next_id: 1,
         }
     }
@@ -424,6 +428,15 @@ impl Config {
         let id = self.next_id.max(max_existing + 1).max(1);
         self.next_id = id + 1;
         id
+    }
+
+    /// Panel opacity for a fence color: the user's override, clamped so a fence never becomes
+    /// invisible, or the color's own alpha.
+    pub fn panel_opacity(&self, color: &str) -> u8 {
+        match self.opacity {
+            Some(a) => a.clamp(32, 255),
+            None => color_alpha(color),
+        }
     }
 
     pub fn find(&self, id: u64) -> Option<&Fence> {
@@ -1280,5 +1293,16 @@ mod tests {
         assert_eq!(load_config_readonly(&path), cfg);
         assert!(path.exists(), "a readable BOM file must not be renamed");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn panel_opacity_uses_the_color_alpha_or_the_clamped_override() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.panel_opacity("blue"), DEFAULT_ALPHA);
+        assert_eq!(cfg.panel_opacity(TEAL_GLASS), 0x6F);
+        cfg.opacity = Some(160);
+        assert_eq!(cfg.panel_opacity("blue"), 160);
+        cfg.opacity = Some(0);
+        assert_eq!(cfg.panel_opacity("blue"), 32);
     }
 }

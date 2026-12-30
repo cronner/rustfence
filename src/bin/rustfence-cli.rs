@@ -49,7 +49,7 @@ const COMMANDS: [(&str, &str); 14] = [
     ("item list [--fence F]", ""),
     ("item move <item> --to <fence|desktop> [--slot N]", ""),
     ("organize", ""),
-    ("view hide|show|front|front-off", ""),
+    ("view hide|show", ""),
     ("describe", "command list and MCP tool catalog as JSON"),
     ("skill", "agent guide (Markdown)"),
     ("mcp", "run an MCP server over stdin/stdout (JSON-RPC 2.0)"),
@@ -289,11 +289,11 @@ fn build_action(rest: &[String]) -> Result<Action, String> {
         "view" => {
             check_opts(&opts, &[], &[])?;
             if opts.pos.len() != 1 {
-                return Err("usage: rustfence-cli view hide|show|front|front-off".to_string());
+                return Err("usage: rustfence-cli view hide|show".to_string());
             }
             let state = &opts.pos[0];
             match state.as_str() {
-                "hide" | "show" | "front" | "front-off" => {
+                "hide" | "show" => {
                     args.insert("state".into(), json!(state));
                 }
                 other => return Err(format!("unknown view state \"{other}\"")),
@@ -777,7 +777,7 @@ fn tool_defs() -> Value {
     json!([
         {
             "name": "status",
-            "description": "Show RustFence status: version, config path, counts, quick-hide and bring-to-front flags.",
+            "description": "Show RustFence status: version, config path, counts and the quick-hide flag.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         },
         {
@@ -885,10 +885,10 @@ fn tool_defs() -> Value {
         },
         {
             "name": "set_view",
-            "description": "Control visibility: hide or show fences (quick-hide), or bring them in front of windows and back.",
+            "description": "Control visibility: hide or show the fences (quick-hide).",
             "inputSchema": {
                 "type": "object",
-                "properties": {"state": {"type": "string", "enum": ["hide", "show", "front", "front-off"]}},
+                "properties": {"state": {"type": "string", "enum": ["hide", "show"]}},
                 "required": ["state"],
                 "additionalProperties": false
             }

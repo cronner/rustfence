@@ -1,6 +1,7 @@
 //! GDI+ rendering of fence windows, the drag ghost and free desktop icons.
 //!
-//! Every window is a top-level layered window. A 32-bit premultiplied DIB is built in three
+//! Fences, free icons and the drag ghost are layered child windows of Explorer's desktop view;
+//! the snap guides are top-level layered windows. A 32-bit premultiplied DIB is built in three
 //! passes: the soft shadow is written straight into the pixel buffer, the glass panel and all
 //! text are drawn with GDI+, and the icons are composited straight into the buffer from
 //! pre-scaled premultiplied pixels ([`crate::icons`]). The result is handed to
@@ -11,10 +12,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, ScreenToClient, SelectObject,
 };
 use windows::Win32::Graphics::GdiPlus::{
     CombineModeReplace, CompositingQualityHighQuality, FillModeWinding, FontStyleBold,
@@ -36,7 +37,10 @@ use windows::Win32::Graphics::GdiPlus::{
     StringTrimmingEllipsisCharacter, StringTrimmingNone, TextRenderingHintAntiAlias, UnitPixel,
     WrapModeTile,
 };
-use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetParent, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ULW_ALPHA,
+    UpdateLayeredWindow,
+};
 use windows::core::PCWSTR;
 
 use crate::icons;
@@ -250,9 +254,14 @@ unsafe fn create_graphics(surface: &Surface) -> Option<(*mut GpBitmap, *mut GpGr
     Some((bmp, g))
 }
 
-/// Blit `surface` to the layered window `hwnd`; `x`/`y` are screen coordinates.
+/// Blit `surface` to the layered window `hwnd`; `x`/`y` are screen coordinates. A child
+/// window is placed in its parent's client area, a top-level window on the screen.
 unsafe fn push_surface(hwnd: HWND, surface: &Surface, x: i32, y: i32) {
-    let dst = POINT { x, y };
+    let parent = GetParent(hwnd).unwrap_or_default();
+    let mut at = POINT { x, y };
+    if !parent.0.is_null() {
+        let _ = ScreenToClient(parent, &mut at);
+    }
     let size = SIZE {
         cx: surface.w,
         cy: surface.h,
@@ -267,7 +276,7 @@ unsafe fn push_surface(hwnd: HWND, surface: &Surface, x: i32, y: i32) {
     let _ = UpdateLayeredWindow(
         hwnd,
         Some(HDC::default()),
-        Some(&dst),
+        Some(&at),
         Some(&size),
         Some(surface.dc),
         Some(&src),
@@ -275,6 +284,22 @@ unsafe fn push_surface(hwnd: HWND, surface: &Surface, x: i32, y: i32) {
         Some(&blend),
         ULW_ALPHA,
     );
+    // Not every Windows version moves a layered child window along with the update: make
+    // sure the window sits at the requested screen rectangle.
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_ok()
+        && (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top) != (x, y, surface.w, surface.h)
+    {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            at.x,
+            at.y,
+            surface.w,
+            surface.h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

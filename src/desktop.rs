@@ -1,19 +1,21 @@
 //! Finding Explorer's desktop windows.
 //!
 //! On Windows 11 the desktop is the top-level `Progman` window; its children are
-//! `SHELLDLL_DefView` (the icon list) and a `WorkerW` that paints the wallpaper. On Windows 10
-//! `SHELLDLL_DefView` lives inside a top-level `WorkerW`. Our fences are top-level layered
-//! windows kept directly above the desktop `anchor` (the top-level window that owns
-//! `SHELLDLL_DefView`, or `Progman`), so they render on every monitor, stay visible with
-//! "Show desktop", and disappear behind normal windows. We hide `SHELLDLL_DefView` while
-//! RustFence runs so Explorer's icons do not show between our windows.
+//! `SHELLDLL_DefView` (the icon view) and a `WorkerW` that paints the wallpaper. On Windows 10
+//! `SHELLDLL_DefView` lives inside a top-level `WorkerW`.
+//!
+//! RustFence's fences, free icons and overlay are child windows of `SHELLDLL_DefView`, so they
+//! are part of the desktop itself: they stay behind normal windows, they show and hide with
+//! "Show desktop", and Explorer never raises the desktop above them. While RustFence runs, the
+//! icon list `SysListView32` inside the view is hidden so Explorer's own icons do not show
+//! under our copies. A small guard process puts the list back if RustFence dies hard.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GA_ROOT, GetAncestor, SW_HIDE, SW_SHOW, ShowWindow,
+    FindWindowExW, FindWindowW, SW_HIDE, SW_SHOWNA, ShowWindow,
 };
 use windows::core::{PCWSTR, w};
 
@@ -22,24 +24,25 @@ use crate::win;
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopLayer {
     pub progman: usize,
+    /// The icon view (`SHELLDLL_DefView`): the parent of every RustFence window.
     pub defview: usize,
-    /// Top-level desktop window; our windows sit directly above it in the z-order.
-    pub host: usize,
+    /// Explorer's icon list (`SysListView32`) inside the view; 0 when it is not there.
+    pub list: usize,
 }
 
 impl DesktopLayer {
-    pub fn host_window(&self) -> HWND {
-        win::hwnd(self.host)
-    }
-
     pub fn defview_window(&self) -> HWND {
         win::hwnd(self.defview)
+    }
+
+    pub fn list_window(&self) -> HWND {
+        win::hwnd(self.list)
     }
 }
 
 /// Locate Explorer's desktop windows.
 pub fn setup() -> Option<DesktopLayer> {
-    inspect()
+    inspect().filter(|l| l.defview != 0)
 }
 
 /// Locate Explorer's desktop windows without touching Explorer (read-only).
@@ -51,16 +54,17 @@ pub fn inspect() -> Option<DesktopLayer> {
             return None;
         }
         let defview = find_defview(progman);
-        // The anchor is the top-level window that hosts the desktop icon view: `Progman` on
-        // Windows 11, a top-level `WorkerW` on Windows 10. Our windows go directly above it.
-        let anchor = defview
-            .map(|dv| GetAncestor(dv, GA_ROOT))
-            .filter(|root| !root.0.is_null())
-            .unwrap_or(progman);
+        let list = defview
+            .and_then(|dv| {
+                FindWindowExW(Some(dv), None, w!("SysListView32"), PCWSTR::null())
+                    .ok()
+                    .filter(|h| !h.0.is_null())
+            })
+            .unwrap_or_default();
         Some(DesktopLayer {
             progman: win::hval(progman),
             defview: defview.map(win::hval).unwrap_or(0),
-            host: win::hval(anchor),
+            list: win::hval(list),
         })
     }
 }
@@ -78,37 +82,33 @@ fn find_defview(progman: HWND) -> Option<HWND> {
     win::find_window_with_child_class("WorkerW", "SHELLDLL_DefView")
 }
 
-/// Raw handle of `SHELLDLL_DefView` while we hide it, so crash handlers can restore it
+/// Raw handle of Explorer's icon list while we hide it, so crash handlers can restore it
 /// without allocating or looking anything up.
-static HIDDEN_DEFVIEW: AtomicIsize = AtomicIsize::new(0);
+static HIDDEN_LIST: AtomicIsize = AtomicIsize::new(0);
 
-/// Show or hide Explorer's desktop icon view.
-pub fn set_defview_visible(defview: HWND, visible: bool) {
-    if defview.0.is_null() {
+/// Show or hide Explorer's desktop icon list.
+pub fn set_icons_visible(list: HWND, visible: bool) {
+    if list.0.is_null() {
         return;
     }
-    // SAFETY: toggling visibility of Explorer's desktop icon window.
+    // SAFETY: toggling visibility of Explorer's desktop icon list window.
     unsafe {
-        let _ = ShowWindow(defview, if visible { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindow(list, if visible { SW_SHOWNA } else { SW_HIDE });
     }
-    HIDDEN_DEFVIEW.store(
-        if visible {
-            0
-        } else {
-            win::hval(defview) as isize
-        },
+    HIDDEN_LIST.store(
+        if visible { 0 } else { win::hval(list) as isize },
         Ordering::SeqCst,
     );
 }
 
-/// Make the hidden icon view visible again. Allocation-free; safe to call from a panic hook
-/// or an unhandled-exception filter.
-pub fn restore_hidden_defview_now() {
-    let raw = HIDDEN_DEFVIEW.swap(0, Ordering::SeqCst);
+/// Make Explorer's hidden icon list visible again. Allocation-free; safe to call from a panic
+/// hook or an unhandled-exception filter.
+pub fn restore_hidden_icons_now() {
+    let raw = HIDDEN_LIST.swap(0, Ordering::SeqCst);
     if raw != 0 {
-        // SAFETY: plain ShowWindow on the handle stored when we hid the icon view.
+        // SAFETY: plain ShowWindow on the handle stored when we hid the icon list.
         unsafe {
-            let _ = ShowWindow(win::hwnd(raw as usize), SW_SHOW);
+            let _ = ShowWindow(win::hwnd(raw as usize), SW_SHOWNA);
         }
     }
 }
@@ -132,18 +132,22 @@ pub fn hidden_marker_exists(config_dir: &Path) -> bool {
     marker_path(config_dir).exists()
 }
 
-/// Find `SHELLDLL_DefView` afresh (used by `--restore-icons` and on shutdown).
-pub fn find_current_defview() -> Option<HWND> {
+/// Find Explorer's icon list afresh (used by `--restore-icons`, the guard and on shutdown).
+pub fn find_current_list() -> Option<HWND> {
     // SAFETY: plain window lookup.
     let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }.ok()?;
-    find_defview(progman)
+    let defview = find_defview(progman)?;
+    // SAFETY: plain child lookup inside the view.
+    unsafe { FindWindowExW(Some(defview), None, w!("SysListView32"), PCWSTR::null()) }
+        .ok()
+        .filter(|h| !h.0.is_null())
 }
 
 /// Put Explorer's desktop icons back. Safe to call when they were never hidden.
 pub fn restore_icons() -> bool {
-    match find_current_defview() {
-        Some(dv) => {
-            set_defview_visible(dv, true);
+    match find_current_list() {
+        Some(list) => {
+            set_icons_visible(list, true);
             true
         }
         None => false,

@@ -12,7 +12,7 @@ use windows::core::w;
 use crate::win;
 
 const TRAY_UID: u32 = 1;
-const TIP: &str = "RustFence — right-click for options";
+const TIP: &str = "RustFence — click for settings, right-click for options";
 
 fn base(owner: HWND) -> NOTIFYICONDATAW {
     // SAFETY: NOTIFYICONDATAW is a plain C struct; all-zero is a valid starting value.

@@ -21,21 +21,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, GW_HWNDNEXT, GWLP_USERDATA, GetSystemMetrics, GetWindow, HC_ACTION,
-    HCURSOR, HHOOK, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
-    IDC_SIZENWSE, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASS_STYLES,
-    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, HC_ACTION, HCURSOR, HHOOK, HMENU,
+    HWND_BOTTOM, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, KillTimer, LWA_ALPHA,
+    LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXDOUBLECLK,
+    SM_CYDOUBLECLK, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -48,15 +47,17 @@ use crate::layout::{self, Hot, Metrics, Rect};
 use crate::model::{self, Config, DesktopItem, Fence};
 use crate::paint::{self, FencePaint, FreeIconPaint, GhostPaint};
 use crate::rename;
+use crate::settings_ui;
 use crate::tray;
 use crate::win;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_HOOK_TOGGLE: u32 = WM_APP + 2;
 pub const WM_PING: u32 = WM_APP + 3;
+pub const WM_SETTINGS: u32 = WM_APP + 4;
 pub const TIMER_POLL: usize = 1;
 pub const POLL_MS: u32 = 2000;
-/// Hotkey id for Ctrl+Alt+Space (bring the fences to the front).
+/// Hotkey id for Ctrl+Alt+Space (show or hide the fences).
 pub const HOTKEY_PEEK: i32 = 1;
 /// Pseudo fence id used while dragging a free desktop icon.
 const DESKTOP_SOURCE: u64 = 0;
@@ -67,7 +68,7 @@ const CMD_TOGGLE_HIDE_ICONS: u32 = 102;
 const CMD_PEEK: u32 = 103;
 const CMD_OPEN_CONFIG: u32 = 104;
 const CMD_EXIT: u32 = 105;
-const CMD_PEEK_TOP: u32 = 106;
+const CMD_SETTINGS: u32 = 106;
 const CMD_RENAME: u32 = 110;
 const CMD_ROLL: u32 = 111;
 const CMD_SORT_BASE: u32 = 160;
@@ -99,7 +100,7 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 /// Like [`with_app`], but returns `None` instead of panicking when the state is not
 /// initialized or is already borrowed. Window procedures use this: Windows can deliver a
 /// message synchronously while the state is borrowed (for example from `ShowWindow`).
-fn try_with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub(crate) fn try_with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut borrow) => borrow.as_mut().map(f),
         Err(_) => None,
@@ -107,7 +108,7 @@ fn try_with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// Run `f` on the app state when it is free, then run the effects it returns.
-fn with_effects(f: impl FnOnce(&mut App) -> Vec<Effect>) {
+pub(crate) fn with_effects(f: impl FnOnce(&mut App) -> Vec<Effect>) {
     if let Some(effects) = try_with_app(f) {
         run_effects(effects);
     }
@@ -204,10 +205,10 @@ pub struct App {
     top: HWND,
     layer: DesktopLayer,
     overlay: HWND,
+    /// The settings window while it is open.
+    pub(crate) settings: Option<HWND>,
     pub(crate) peek: bool,
-    /// Fences are brought above normal windows (Peek); not persisted.
-    pub(crate) topmost: bool,
-    /// True while the global bring-to-front hotkey is registered.
+    /// True while the global show/hide hotkey is registered.
     pub(crate) hotkey: bool,
     pub(crate) icons_hidden: bool,
     drag: Drag,
@@ -218,7 +219,7 @@ pub struct App {
     hook: Option<HHOOK>,
     cursors: Cursors,
     pub(crate) config_path: PathBuf,
-    config_dir: PathBuf,
+    pub(crate) config_dir: PathBuf,
     no_hide_icons: bool,
     area_override: Option<Rect>,
     /// Fixed scan folders (`--scan-dir`); empty means the real desktop.
@@ -252,8 +253,8 @@ impl App {
             top,
             layer,
             overlay,
+            settings: None,
             peek: false,
-            topmost: false,
             hotkey: false,
             icons_hidden: false,
             drag: Drag::None,
@@ -313,11 +314,8 @@ pub(crate) enum Effect {
         handles: Vec<HWND>,
         show: bool,
     },
-    /// Move windows into the topmost band (`on`) or back into the desktop band.
-    SetTopmost {
-        handles: Vec<HWND>,
-        on: bool,
-    },
+    /// Open (or bring back) the settings window.
+    OpenSettings,
     Exit,
 }
 
@@ -376,7 +374,7 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
         _ => None,
     };
     let accent = model::color_rgb(&fence.color);
-    let alpha = model::color_alpha(&fence.color);
+    let alpha = app.cfg.panel_opacity(&fence.color);
     Some((
         view.hwnd,
         FencePaint {
@@ -552,23 +550,23 @@ pub fn register_classes() {
     });
 }
 
-/// Transparent, nearly invisible top-level window covering the whole virtual desktop. It sits
-/// at the bottom of the desktop band and catches right-clicks on empty wallpaper while
+/// Transparent, nearly invisible child window of the desktop icon view, covering its client
+/// area. It stays below the fences and catches right-clicks on the empty wallpaper while
 /// Explorer's own icons are hidden.
-pub fn create_overlay(anchor: HWND) -> HWND {
-    let vs = win::virtual_screen_rect();
-    // SAFETY: creates our own top-level layered window in the desktop band.
+pub fn create_overlay(parent: HWND) -> HWND {
+    let size = win::client_size(parent);
+    // SAFETY: creates our own layered child window inside the desktop view.
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_NOACTIVATE,
             w!("RustFenceOverlay"),
             w!(""),
-            WS_POPUP | WS_CLIPSIBLINGS,
-            vs.x,
-            vs.y,
-            vs.w,
-            vs.h,
-            None,
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            size.w,
+            size.h,
+            Some(parent),
             None,
             Some(win::hinstance()),
             None,
@@ -577,18 +575,16 @@ pub fn create_overlay(anchor: HWND) -> HWND {
         if !hwnd.0.is_null() {
             // Alpha 1/255 is invisible but still receives mouse input.
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
-            if !anchor.0.is_null() {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(anchor),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
         hwnd
     }
@@ -645,36 +641,33 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TRAY => {
             let event = (lp.0 as u32) & 0xffff;
-            if event == WM_LBUTTONUP || event == WM_RBUTTONUP {
-                with_effects(|app| {
-                    if event == WM_RBUTTONUP {
-                        app.menu_pos = win::cursor_pos();
-                        vec![Effect::TrayMenu]
-                    } else {
-                        let want = !app.peek;
-                        apply_peek(app, want)
-                    }
-                });
+            match event {
+                // A left click on the tray icon opens the settings; right-click opens the menu.
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => run_effects(vec![Effect::OpenSettings]),
+                WM_RBUTTONUP => with_effects(|app| {
+                    app.menu_pos = win::cursor_pos();
+                    vec![Effect::TrayMenu]
+                }),
+                _ => {}
             }
             LRESULT(0)
         }
         WM_HOOK_TOGGLE => {
             with_effects(|app| {
-                if app.topmost {
-                    // A desktop double-click ends "bring to front".
-                    apply_topmost(app, false)
-                } else {
-                    let want = wp.0 != 0;
-                    apply_peek(app, want)
-                }
+                let want = !app.peek;
+                apply_peek(app, want)
             });
             LRESULT(0)
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_PEEK => {
             with_effects(|app| {
-                let want = !app.topmost;
-                apply_topmost(app, want)
+                let want = !app.peek;
+                apply_peek(app, want)
             });
+            LRESULT(0)
+        }
+        WM_SETTINGS => {
+            run_effects(vec![Effect::OpenSettings]);
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
@@ -698,11 +691,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_PING => {
             // A second launch asks us to show the fences again and return to the desktop.
-            with_effects(|app| {
-                let mut effects = apply_topmost(app, false);
-                effects.extend(apply_peek(app, false));
-                effects
-            });
+            // (Opening the settings is a separate request, `--settings` / WM_SETTINGS.)
+            with_effects(|app| apply_peek(app, false));
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_POLL => {
@@ -999,13 +989,16 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                     let f = &app.cfg.fences[fidx];
                     let mm = fence_metrics(f);
                     let outer = mm.outer_rect(f);
-                    // SAFETY: moving our own fence window without changing z-order.
+                    // SAFETY: moving our own fence window without changing z-order. Child
+                    // windows use their parent's client coordinates.
                     let _ = unsafe {
+                        let defview = app.layer.defview_window();
+                        let (lx, ly) = win::screen_to_client(defview, outer.x, outer.y);
                         SetWindowPos(
                             hwnd,
                             None,
-                            outer.x,
-                            outer.y,
+                            lx,
+                            ly,
                             outer.w,
                             outer.h,
                             SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1267,87 +1260,6 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
     }
 }
 
-/// Our desktop windows from bottom to top: overlay, fences, free icons, drag ghost.
-fn band_order(app: &App) -> Vec<HWND> {
-    let mut out = Vec::new();
-    if !app.overlay.0.is_null() {
-        out.push(app.overlay);
-    }
-    for id in &app.z_order {
-        if let Some(v) = app.views.get(id)
-            && !v.hwnd.0.is_null()
-        {
-            out.push(v.hwnd);
-        }
-    }
-    for v in app.free.values() {
-        if !v.hwnd.0.is_null() {
-            out.push(v.hwnd);
-        }
-    }
-    if let Some(g) = app.ghost
-        && !g.0.is_null()
-    {
-        out.push(g);
-    }
-    out
-}
-
-/// Keep every window of the desktop band directly above the desktop anchor, in band order,
-/// so normal windows stay in front of them.
-fn band_enforce(app: &App) {
-    let anchor = app.layer.host_window();
-    if anchor.0.is_null() {
-        return;
-    }
-    let mut below = anchor;
-    // SAFETY: z-order queries and moves on our own windows and the desktop anchor.
-    unsafe {
-        for h in band_order(app) {
-            if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() {
-                continue;
-            }
-            let next = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
-            if next != below {
-                let _ = SetWindowPos(
-                    h,
-                    Some(below),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-            below = h;
-        }
-    }
-}
-
-/// Move one of our windows directly above the window that sits below it in band order, so
-/// windows that must stay above it (free icons, drag ghost) keep their place.
-fn band_raise(app: &App, hwnd: HWND) {
-    let order = band_order(app);
-    let Some(idx) = order.iter().position(|h| *h == hwnd) else {
-        return;
-    };
-    let Some(below) = idx.checked_sub(1).map(|i| order[i]) else {
-        return;
-    };
-    // SAFETY: z-order move of our own window within the desktop band.
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(below),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
-
 fn raise_fence(app: &mut App, id: u64) {
     if app.z_order.last() == Some(&id) {
         return;
@@ -1356,7 +1268,18 @@ fn raise_fence(app: &mut App, id: u64) {
     app.z_order.push(id);
     if let Some(v) = app.views.get(&id) {
         let hwnd = v.hwnd;
-        band_raise(app, hwnd);
+        // SAFETY: z-order move of our own fence among its siblings on the desktop.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -1492,15 +1415,17 @@ fn finish_drag(app: &mut App, effects: &mut Vec<Effect>) {
                     let f = &mut app.cfg.fences[fidx];
                     f.x = sx;
                     f.y = sy;
+                    let outer = m.outer_rect(f);
                     if let Some(v) = app.views.get(&id) {
-                        let outer = m.outer_rect(f);
+                        let defview = app.layer.defview_window();
                         // SAFETY: moves our own fence window without changing z-order.
                         let _ = unsafe {
+                            let (lx, ly) = win::screen_to_client(defview, outer.x, outer.y);
                             SetWindowPos(
                                 v.hwnd,
                                 None,
-                                outer.x,
-                                outer.y,
+                                lx,
+                                ly,
                                 outer.w,
                                 outer.h,
                                 SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1590,19 +1515,19 @@ fn finish_drag(app: &mut App, effects: &mut Vec<Effect>) {
 // ---------------------------------------------------------------------------------------------
 // Peek, desktop icon visibility, mouse hook, shutdown
 
-fn sync_icons_visibility(app: &mut App) {
+pub(crate) fn sync_icons_visibility(app: &mut App) {
     let want_hidden = !app.peek && app.cfg.hide_desktop_icons && !app.no_hide_icons;
-    let dv = app.layer.defview_window();
-    if dv.0.is_null() {
-        // No Explorer icon view: we never hide icons, and the overlay must not take clicks.
+    let list = app.layer.list_window();
+    if list.0.is_null() {
+        // No Explorer icon list: we never hide icons, and the overlay must not take clicks.
         app.icons_hidden = false;
     } else if want_hidden && !app.icons_hidden {
         // Record the marker first so even a hard kill leaves a trace to repair on next start.
         desktop::write_hidden_marker(&app.config_dir);
-        desktop::set_defview_visible(dv, false);
+        desktop::set_icons_visible(list, false);
         app.icons_hidden = true;
     } else if !want_hidden && app.icons_hidden {
-        desktop::set_defview_visible(dv, true);
+        desktop::set_icons_visible(list, true);
         app.icons_hidden = false;
         desktop::clear_hidden_marker(&app.config_dir);
     }
@@ -1613,11 +1538,7 @@ fn sync_icons_visibility(app: &mut App) {
         let _ = unsafe {
             ShowWindow(
                 app.overlay,
-                if app.icons_hidden {
-                    SW_SHOWNOACTIVATE
-                } else {
-                    SW_HIDE
-                },
+                if app.icons_hidden { SW_SHOWNA } else { SW_HIDE },
             )
         };
     }
@@ -1627,12 +1548,12 @@ fn restore_icons_if_hidden(app: &mut App) {
     if !app.icons_hidden {
         return;
     }
-    let dv = app.layer.defview_window();
+    let list = app.layer.list_window();
     // SAFETY: IsWindow only reads the window handle; it is safe for any value.
-    let valid = !dv.0.is_null()
-        && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(dv)) }.as_bool();
+    let valid = !list.0.is_null()
+        && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(list)) }.as_bool();
     if valid {
-        desktop::set_defview_visible(dv, true);
+        desktop::set_icons_visible(list, true);
     } else {
         desktop::restore_icons();
     }
@@ -1644,10 +1565,6 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
     let mut effects = Vec::new();
     if app.peek == on {
         return effects;
-    }
-    if on && app.topmost {
-        // Quick-hide and "bring to front" are opposites; end the front mode first.
-        effects.extend(apply_topmost(app, false));
     }
     if !matches!(app.drag, Drag::None) {
         finish_drag(app, &mut effects);
@@ -1671,61 +1588,7 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
     effects
 }
 
-/// Bring the fences above normal windows (Peek) or return them to the desktop
-/// band. Called from the tray/desktop menu and the Ctrl+Alt+Space hotkey.
-pub(crate) fn apply_topmost(app: &mut App, on: bool) -> Vec<Effect> {
-    let mut effects = Vec::new();
-    if app.topmost == on {
-        return effects;
-    }
-    if on && app.peek {
-        // Quick-hidden fences become visible again; they are about to come to the front.
-        effects.extend(apply_peek(app, false));
-    }
-    if !matches!(app.drag, Drag::None) {
-        finish_drag(app, &mut effects);
-    }
-    app.topmost = on;
-    let handles: Vec<HWND> = app
-        .views
-        .values()
-        .map(|v| v.hwnd)
-        .chain(app.free.values().map(|v| v.hwnd))
-        .filter(|h| !h.0.is_null())
-        .collect();
-    effects.push(Effect::SetTopmost { handles, on });
-    effects.push(Effect::RedrawAll);
-    effects
-}
-
-/// Keep our windows in the desktop band, or keep them topmost while "bring to front" is on.
-fn enforce_order(app: &App) {
-    if app.topmost {
-        // SAFETY: z-order changes on our own windows.
-        unsafe {
-            for h in band_order(app) {
-                if h == app.overlay
-                    || !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool()
-                {
-                    continue;
-                }
-                let _ = SetWindowPos(
-                    h,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
-    } else {
-        band_enforce(app);
-    }
-}
-
-fn update_mouse_hook(app: &mut App) {
+pub(crate) fn update_mouse_hook(app: &mut App) {
     let want = app.cfg.double_click_peek || app.peek;
     match (want, app.hook) {
         (true, None) => {
@@ -1794,15 +1657,11 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> 
                     {
                         return None;
                     }
-                    if app.topmost {
-                        // A desktop double-click ends "bring to front".
-                        return Some((app.top, 1usize));
-                    }
-                    Some((app.top, if app.peek { 0usize } else { 1usize }))
+                    Some(app.top)
                 })
                 .flatten();
-                if let Some((top, wp)) = target {
-                    let _ = PostMessageW(Some(top), WM_HOOK_TOGGLE, WPARAM(wp), LPARAM(0));
+                if let Some(top) = target {
+                    let _ = PostMessageW(Some(top), WM_HOOK_TOGGLE, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -1851,6 +1710,9 @@ fn do_exit() {
         let overlay = std::mem::take(&mut app.overlay);
         if !overlay.0.is_null() {
             handles.push(overlay);
+        }
+        if let Some(settings) = app.settings.take() {
+            handles.push(settings);
         }
         Some((app.top, handles))
     });
@@ -1909,7 +1771,29 @@ pub fn register_hotkey(top: HWND) {
 // ---------------------------------------------------------------------------------------------
 // Effects
 
-fn run_effects(effects: Vec<Effect>) {
+/// Open the settings window, or bring it to the front when it is already open. Quick-hidden
+/// fences come back first so the effect of changes is visible.
+fn do_open_settings() {
+    if with_app(|app| app.peek) {
+        with_effects(|app| apply_peek(app, false));
+    }
+    let existing = with_app(|app| app.settings).filter(|h| {
+        // SAFETY: IsWindow only reads the window handle.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(*h)) }.as_bool()
+    });
+    if let Some(hwnd) = existing {
+        // SAFETY: plain visibility and focus calls on our own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        settings_ui::refresh(hwnd);
+    } else {
+        settings_ui::open();
+    }
+}
+
+pub(crate) fn run_effects(effects: Vec<Effect>) {
     let mut queue: VecDeque<Effect> = effects.into();
     while let Some(effect) = queue.pop_front() {
         match effect {
@@ -2045,37 +1929,12 @@ fn run_effects(effects: Vec<Effect>) {
                 unsafe {
                     for h in handles {
                         if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() {
-                            let _ = ShowWindow(h, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                            let _ = ShowWindow(h, if show { SW_SHOWNA } else { SW_HIDE });
                         }
                     }
                 }
             }
-            Effect::SetTopmost { handles, on } => {
-                // SAFETY: z-order and visibility changes on our own fence and free-icon windows.
-                unsafe {
-                    for h in handles {
-                        if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() {
-                            continue;
-                        }
-                        if on {
-                            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                        }
-                        let insert_after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                        let _ = SetWindowPos(
-                            h,
-                            Some(insert_after),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                    }
-                }
-                if !on {
-                    with_app(|app| band_enforce(app));
-                }
-            }
+            Effect::OpenSettings => do_open_settings(),
             Effect::Exit => do_exit(),
         }
     }
@@ -2135,7 +1994,7 @@ fn apply_guides(guides: &[layout::Guide]) {
                 paint::redraw_guide(hwnd, &g, scale);
                 if created_new {
                     // SAFETY: shows our own guide window without activating it.
-                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
                 }
             }
             None => {
@@ -2183,28 +2042,38 @@ fn do_show_ghost() {
         Some((m.cell_w + 8, m.cell_h + 4))
     });
     if let Some((w, h)) = need {
-        // SAFETY: creates our layered drag-ghost window in the desktop band.
+        let parent = with_app(|app| app.layer.defview_window());
+        // SAFETY: creates our layered drag-ghost child window on the desktop.
         let created = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                 w!("RustFenceGhost"),
                 w!(""),
-                WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
                 0,
                 0,
                 w,
                 h,
-                None,
+                Some(parent),
                 None,
                 Some(win::hinstance()),
                 None,
             )
         };
         if let Ok(hwnd) = created {
-            with_app(|app| {
-                app.ghost = Some(hwnd);
-                band_raise(app, hwnd);
-            });
+            with_app(|app| app.ghost = Some(hwnd));
+            // SAFETY: puts our own ghost window on top of its siblings.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
         }
     }
     let job = with_app(|app| ghost_job(app));
@@ -2236,6 +2105,7 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
     }
     // Create windows for fences that do not have one yet.
     let missing: Vec<(u64, i32, i32, i32, i32)> = with_app(|app| {
+        let defview = app.layer.defview_window();
         app.cfg
             .fences
             .iter()
@@ -2243,24 +2113,25 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
             .map(|f| {
                 let m = fence_metrics(f);
                 let outer = m.outer_rect(f);
-                (f.id, outer.x, outer.y, outer.w, outer.h)
+                let (lx, ly) = win::screen_to_client(defview, outer.x, outer.y);
+                (f.id, lx, ly, outer.w, outer.h)
             })
             .collect()
     });
     for (id, x, y, w, h) in missing {
-        let hidden = with_app(|app| app.peek);
-        // SAFETY: creates our layered fence window in the desktop band.
+        let (hidden, parent) = with_app(|app| (app.peek, app.layer.defview_window()));
+        // SAFETY: creates our layered fence as a child window of the desktop view.
         let created = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE,
                 w!("RustFenceWindow"),
                 w!(""),
-                WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
                 x,
                 y,
                 w,
                 h,
-                None,
+                Some(parent),
                 None,
                 Some(win::hinstance()),
                 None,
@@ -2285,9 +2156,20 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
                 app.z_order.retain(|x| *x != id);
                 app.z_order.push(id);
             });
-            if hidden {
-                // SAFETY: hides our own freshly created window while quick-hide is active.
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            // SAFETY: z-order and visibility of our own newly created window.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if hidden {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
         }
     }
@@ -2296,7 +2178,6 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
         queue.push_back(Effect::Redraw(id));
     }
     sync_free_windows(queue);
-    with_app(|app| enforce_order(app));
 }
 
 /// Create, destroy and repaint the windows of the free desktop icons.
@@ -2321,11 +2202,13 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
         });
     }
     // Create windows for free icons that do not have one yet.
+    let parent = with_app(|app| app.layer.defview_window());
     let missing: Vec<(String, i32, i32, i32, i32, bool)> = with_app(|app| {
         let area = default_area(app);
         let m = area_metrics(&area);
         let cells = free_cells(app);
         let hidden = app.peek;
+        let defview = app.layer.defview_window();
         app.cfg
             .desktop_icons
             .iter()
@@ -2333,32 +2216,44 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
             .filter(|(_, k)| !app.free.contains_key(*k))
             .filter_map(|(i, k)| {
                 let (x, y) = *cells.get(i)?;
-                Some((k.clone(), x, y, m.free_cell_w, m.free_cell_h, hidden))
+                let (lx, ly) = win::screen_to_client(defview, x, y);
+                Some((k.clone(), lx, ly, m.free_cell_w, m.free_cell_h, hidden))
             })
             .collect()
     });
     for (key, x, y, w, h, hidden) in missing {
-        // SAFETY: creates our layered free-icon window in the desktop band.
+        // SAFETY: creates our layered free-icon window as a child of the desktop view.
         let created = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE,
                 w!("RustFenceFreeIcon"),
                 w!(""),
-                WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
                 x,
                 y,
                 w,
                 h,
-                None,
+                Some(parent),
                 None,
                 Some(win::hinstance()),
                 None,
             )
         };
         if let Ok(hwnd) = created {
-            if hidden {
-                // SAFETY: hides our own freshly created window while quick-hide is active.
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            // SAFETY: z-order and visibility of our own newly created window.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if hidden {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
             with_app(|app| {
                 app.free.insert(
@@ -2377,12 +2272,12 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
 }
 
 fn do_poll(queue: &mut VecDeque<Effect>) {
-    // Rebuild the desktop layer if Explorer restarted and took the desktop anchor with it.
+    // Rebuild the desktop layer if Explorer restarted and took the icon view with it.
     let host_alive = with_app(|app| {
         // SAFETY: IsWindow only reads the window handle; it is safe for any value.
         !app.exiting
             && unsafe {
-                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(app.layer.host_window()))
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(app.layer.defview_window()))
             }
             .as_bool()
     });
@@ -2395,7 +2290,6 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
             let old: Vec<HWND> = with_app(|app| {
                 app.drag = Drag::None;
                 app.peek = false;
-                app.topmost = false;
                 app.icons_hidden = false;
                 desktop::clear_hidden_marker(&app.config_dir);
                 app.ghost = None;
@@ -2415,7 +2309,7 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
                     }
                 }
             }
-            let overlay = create_overlay(layer.host_window());
+            let overlay = create_overlay(layer.defview_window());
             let (top, had_tray) = with_app(|app| {
                 app.layer = layer;
                 app.overlay = overlay;
@@ -2432,10 +2326,6 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
         }
         return;
     }
-
-    // Keep our windows directly above the desktop and below normal windows (or topmost
-    // while "bring to front" is active).
-    with_app(|app| enforce_order(app));
 
     // Pick up new or removed desktop items.
     let fresh = with_app(|app| {
@@ -2562,6 +2452,7 @@ fn build_fence_menu(app: &App, fence_id: u64, item: Option<&str>) -> Option<HMEN
             MF_STRING,
         );
         add_separator(menu);
+        add_menu_item(menu, CMD_SETTINGS, "Settings…", MF_STRING);
         add_menu_item(menu, CMD_EXIT, "Exit RustFence", MF_STRING);
         Some(menu)
     }
@@ -2610,20 +2501,15 @@ fn build_desktop_menu(app: &App) -> Option<HMENU> {
         add_menu_item(menu, CMD_NEW_FENCE, "New fence", MF_STRING);
         add_menu_item(menu, CMD_AUTO_ORGANIZE, "Auto-organize icons", MF_STRING);
         add_separator(menu);
-        add_menu_item(menu, CMD_PEEK, "Quick-hide fences", MF_STRING);
-        let mut top_flags = MF_STRING;
-        if app.topmost {
-            top_flags |= MF_CHECKED;
-        }
         add_menu_item(
             menu,
-            CMD_PEEK_TOP,
-            if app.hotkey {
-                "Bring fences to front (Ctrl+Alt+Space)"
+            CMD_PEEK,
+            if app.peek {
+                "Show fences (Ctrl+Alt+Space)"
             } else {
-                "Bring fences to front"
+                "Quick-hide fences (Ctrl+Alt+Space)"
             },
-            top_flags,
+            MF_STRING,
         );
         let mut flags = MF_STRING;
         if app.cfg.hide_desktop_icons {
@@ -2636,6 +2522,7 @@ fn build_desktop_menu(app: &App) -> Option<HMENU> {
             flags,
         );
         add_separator(menu);
+        add_menu_item(menu, CMD_SETTINGS, "Settings…", MF_STRING);
         add_menu_item(menu, CMD_OPEN_CONFIG, "Open config folder", MF_STRING);
         add_menu_item(menu, CMD_EXIT, "Exit RustFence", MF_STRING);
         Some(menu)
@@ -2648,27 +2535,20 @@ fn build_tray_menu(app: &App) -> Option<HMENU> {
         let menu = CreatePopupMenu().ok()?;
         add_menu_item(
             menu,
-            CMD_PEEK,
-            if app.peek {
-                "Show fences"
-            } else {
-                "Quick-hide fences"
-            },
+            CMD_SETTINGS,
+            "Settings…\tclick the tray icon",
             MF_STRING,
         );
-        let mut top_flags = MF_STRING;
-        if app.topmost {
-            top_flags |= MF_CHECKED;
-        }
+        add_separator(menu);
         add_menu_item(
             menu,
-            CMD_PEEK_TOP,
-            if app.hotkey {
-                "Bring fences to front\tCtrl+Alt+Space"
+            CMD_PEEK,
+            if app.peek {
+                "Show fences (Ctrl+Alt+Space)"
             } else {
-                "Bring fences to front"
+                "Quick-hide fences (Ctrl+Alt+Space)"
             },
-            top_flags,
+            MF_STRING,
         );
         add_menu_item(menu, CMD_AUTO_ORGANIZE, "Auto-organize icons", MF_STRING);
         add_menu_item(menu, CMD_NEW_FENCE, "New fence", MF_STRING);
@@ -2757,10 +2637,7 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
             let want = !app.peek;
             effects.extend(apply_peek(app, want));
         }
-        CMD_PEEK_TOP => {
-            let want = !app.topmost;
-            effects.extend(apply_topmost(app, want));
-        }
+        CMD_SETTINGS => effects.push(Effect::OpenSettings),
         CMD_OPEN_CONFIG => {
             effects.push(Effect::OpenPath(
                 app.config_dir.to_string_lossy().into_owned(),

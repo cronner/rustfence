@@ -5,9 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::app::{
-    App, Effect, apply_peek, apply_topmost, area_metrics, default_area, fence_metrics,
-};
+use crate::app::{App, Effect, apply_peek, area_metrics, default_area, fence_metrics};
 use crate::layout::Metrics;
 use crate::model::{self, Config, DesktopItem, Fence};
 use crate::win;
@@ -191,7 +189,6 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
                     "items": app.items.len(),
                     "free_icons": app.cfg.desktop_icons.len(),
                     "peek": app.peek,
-                    "front": app.topmost,
                     "hotkey": app.hotkey,
                     "icons_hidden": app.icons_hidden,
                     "hide_desktop_icons": app.cfg.hide_desktop_icons,
@@ -476,19 +473,11 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
             match state {
                 "hide" => effects.extend(apply_peek(app, true)),
                 "show" => effects.extend(apply_peek(app, false)),
-                "front" => effects.extend(apply_topmost(app, true)),
-                "front-off" => effects.extend(apply_topmost(app, false)),
                 _ => {
-                    return (
-                        ipc_err("invalid", "state must be hide, show, front or front-off"),
-                        effects,
-                    );
+                    return (ipc_err("invalid", "state must be hide or show"), effects);
                 }
             }
-            (
-                ipc_ok(json!({"peek": app.peek, "front": app.topmost})),
-                effects,
-            )
+            (ipc_ok(json!({"peek": app.peek})), effects)
         }
         _ => (
             ipc_err("unknown_command", &format!("Unknown command: {cmd}")),

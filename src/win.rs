@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForMonitor;
@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetClassNameW, GetCursorPos, IsWindowVisible,
+    EnumWindows, FindWindowExW, GetClassNameW, GetClientRect, GetCursorPos, IsWindowVisible,
 };
 use windows::core::PCWSTR;
 
@@ -79,6 +79,25 @@ pub fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
         let _ = ClientToScreen(hwnd, &mut p);
     }
     (p.x, p.y)
+}
+
+pub fn screen_to_client(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
+    let mut p = POINT { x, y };
+    // SAFETY: `p` is a valid in/out point for the lifetime of the call.
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut p);
+    }
+    (p.x, p.y)
+}
+
+/// Size of the client area of `hwnd`.
+pub fn client_size(hwnd: HWND) -> Rect {
+    let mut r = RECT::default();
+    // SAFETY: `r` is a valid out-pointer for the lifetime of the call.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    Rect::new(0, 0, (r.right - r.left).max(1), (r.bottom - r.top).max(1))
 }
 
 pub fn class_name(hwnd: HWND) -> String {

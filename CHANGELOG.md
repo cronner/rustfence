@@ -4,6 +4,31 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.2] - 2026-12-30
+
+### Tilføjet
+
+- **Indstillingsvindue**: klik på bakkeikonet, vælg «Settings…» i en menu, eller kør
+  `rustfence --settings`. Her kan du oprette og slette rammer, skifte navn, farve og
+  gennemsigtighed, låse og klappe rammer sammen, flytte ikoner til skrivebordet eller ind i
+  den valgte ramme, køre auto-organisering og vælge, om Explorer-ikonerne skal skjules.
+  Vinduet virker med både mus og tastatur (Tab, piletaster, Enter og Esc), og farveboksen
+  viser også en egen hex-farve, hvis rammen har en. Vinduet åbnes automatisk ved første
+  kørsel.
+- **Vogterproces**: hvis RustFence bliver dræbt hårdt, viser en lille hjælpeproces
+  Explorer-ikonerne igen.
+- Nyt flag: `--settings`.
+
+### Ændret
+
+- **Nyt skrivebordslag**: rammer, frie ikoner og træk-skyggen er nu børnevinduer af
+  Explorers skrivebordsvisning (`SHELLDLL_DefView`) i stedet for separate vinduer oven på
+  skrivebordet. Det fjerner kampen om lagdelingen med andre vinduer. Kun Explorer-ikonlisten
+  skjules.
+- `Ctrl+Alt+Space` og dobbeltklik på det tomme skrivebord viser eller skjuler rammerne
+  (quick-hide). «Bring to front» er fjernet, da børnevinduer altid ligger på skrivebordet.
+- `rustfence-cli view` tager kun `hide` og `show`.
+
 ## [2026.12.1] - 2026-12-30
 
 ### Tilføjet
