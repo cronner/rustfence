@@ -32,13 +32,13 @@ genvejen «Uninstall RustFence» eller `uninstall.exe` i installationsmappen.
 
 Installationsprogrammet kan også køres uden dialoger:
 
-    rustfence-2026.12.1-windows-x64-setup.exe /S
-    rustfence-2026.12.1-windows-x64-setup.exe /S --dir D:\Apps\RustFence --launch
+    rustfence-<version>-windows-x64-setup.exe /S
+    rustfence-<version>-windows-x64-setup.exe /S --dir D:\Apps\RustFence --launch
     "%LOCALAPPDATA%\Programs\RustFence\uninstall.exe" /S
 
 `/S` (eller `--silent`) installerer uden spørgsmål og starter ikke programmet. Brug `--launch`
 for at starte det bagefter, og `--dir <sti>` for en anden mappe. Se alle flag med
-`rustfence-2026.12.1-windows-x64-setup.exe --help`. Den portable zip og `.exe` virker stadig
+`rustfence-<version>-windows-x64-setup.exe --help`. Den portable zip og `.exe` virker stadig
 uden installation.
 
 ## Funktioner
