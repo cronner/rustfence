@@ -1,0 +1,4 @@
+# Build output
+/target/
+/rustfence.exe
+/rustfence-cli.exe
