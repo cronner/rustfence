@@ -1710,6 +1710,7 @@ fn do_exit() {
         teardown(app);
         app.drag = Drag::None;
         let mut handles: Vec<HWND> = app.views.drain().map(|(_, v)| v.hwnd).collect();
+        paint::clear_backdrops();
         handles.extend(app.free.drain().map(|(_, v)| v.hwnd));
         app.z_order.clear();
         handles.extend(app.guides.iter().flatten().copied());
@@ -2108,6 +2109,7 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
                 let _ = DestroyWindow(hwnd);
             }
         }
+        paint::forget_fence(hwnd);
         with_app(|app| {
             app.views.remove(&id);
             app.z_order.retain(|x| *x != id);
@@ -2311,6 +2313,7 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
                 desktop::clear_hidden_marker(&app.config_dir);
                 app.ghost = None;
                 let mut handles: Vec<HWND> = app.views.drain().map(|(_, v)| v.hwnd).collect();
+                paint::clear_backdrops();
                 handles.extend(app.free.drain().map(|(_, v)| v.hwnd));
                 // Snap guides are topmost; destroy them too so none stay stuck on screen.
                 handles.extend(app.guides.iter().flatten().copied());

@@ -4,6 +4,22 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.5] - 2026-12-30
+
+### Rettet
+
+- Musen hakker ikke længere, når den bevæger sig over en ramme med mange ikoner. Tegningen er nu
+  delt i lag efter samme idé som PecoFence: baggrunden (skygge, farve og glans) tegnes direkte i
+  pixelbufferen, indholdet (titel, ikoner, etiketter, rullepind) gemmes uden markeringer, og når
+  musen eller markeringen flytter sig, tegnes kun de berørte felter om ovenpå den gemte baggrund.
+  En ramme på 1400×1000 med 150 ikoner bruger nu 2–11 ms pr. musebevægelse i stedet for
+  250–400 ms.
+
+### Ændret
+
+- Rullepind og størrelsesgreb tegnes nu i egne hjælpefunktioner, så de kan tegnes igen oven på de
+  felter, der tegnes om.
+
 ## [2026.12.4] - 2026-12-30
 
 ### Tilføjet

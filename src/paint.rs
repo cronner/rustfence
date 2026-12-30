@@ -25,15 +25,15 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFontFamily,
     GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
     GdipDrawArc, GdipDrawLine, GdipDrawLines, GdipDrawPath, GdipDrawString, GdipFillPath,
-    GdipFillRectangle, GdipGetImageGraphicsContext, GdipMeasureString, GdipResetClip,
-    GdipSetClipPath, GdipSetClipRect, GdipSetCompositingQuality, GdipSetInterpolationMode,
-    GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetPixelOffsetMode,
-    GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatFlags,
-    GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GpBitmap,
-    GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen, GpSolidFill,
-    GpStringFormat, InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound,
-    LinearGradientModeVertical, PixelOffsetModeHighQuality, PointF, RectF, SmoothingModeAntiAlias,
-    StringAlignment, StringAlignmentCenter, StringAlignmentNear, StringFormatFlagsNoWrap,
+    GdipGetImageGraphicsContext, GdipMeasureString, GdipResetClip, GdipSetClipRect,
+    GdipSetCompositingQuality, GdipSetInterpolationMode, GdipSetPenEndCap, GdipSetPenLineJoin,
+    GdipSetPenStartCap, GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
+    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
+    GdipSetTextRenderingHint, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage,
+    GpLineGradient, GpPath, GpPen, GpSolidFill, GpStringFormat,
+    InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, LinearGradientModeVertical,
+    PixelOffsetModeHighQuality, PointF, RectF, SmoothingModeAntiAlias, StringAlignment,
+    StringAlignmentCenter, StringAlignmentNear, StringFormatFlagsNoWrap,
     StringTrimmingEllipsisCharacter, StringTrimmingNone, TextRenderingHintAntiAlias, UnitPixel,
     WrapModeTile,
 };
@@ -800,10 +800,7 @@ pub fn shadow_alpha(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32, bl
     if blur <= 0.0 {
         return 0.0;
     }
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    let qx = (px - (x + w / 2.0)).abs() - (w / 2.0 - r);
-    let qy = (py - (y + h / 2.0)).abs() - (h / 2.0 - r);
-    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+    let d = round_rect_sd(px, py, x, y, w, h, r);
     if d <= 0.0 {
         1.0
     } else if d >= blur {
@@ -812,6 +809,14 @@ pub fn shadow_alpha(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32, bl
         let t = 1.0 - d / blur;
         t * t * (3.0 - 2.0 * t)
     }
+}
+
+/// Signed distance from `(px, py)` to a rounded rectangle: negative inside, zero on the edge.
+fn round_rect_sd(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let qx = (px - (x + w / 2.0)).abs() - (w / 2.0 - r);
+    let qy = (py - (y + h / 2.0)).abs() - (h / 2.0 - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
 /// Write the panel's soft shadow (premultiplied black) into the zeroed surface. The panel
@@ -853,9 +858,107 @@ unsafe fn draw_panel_shadow(surface: &mut Surface, f: &Fence, m: &Metrics) {
 // ---------------------------------------------------------------------------------------------
 // Fence painting
 
-/// Paint one fence surface: soft shadow, GDI+ glass panel with labels, then the icons.
+/// Fill the glass panel into the surface pixels: the vertical accent gradient and the
+/// optional top sheen, composited over the shadow from [`draw_panel_shadow`]. GDI+ gradient
+/// fills cost about 100 ms per megapixel for a large panel, so the backdrop is rasterised
+/// here and GDI+ only draws the thin border and the overlay content on top.
+unsafe fn fill_glass_backdrop(surface: &mut Surface, p: &FencePaint) {
+    let f = &p.fence;
+    let m = &p.m;
+    let sh = m.shadow as f32;
+    let x = sh;
+    let y = sh;
+    let w = m.panel_width(f) as f32;
+    let ph = m.panel_height(f) as f32;
+    if w <= 0.0 || ph <= 0.0 {
+        return;
+    }
+    let radius = m.radius as f32;
+    let light = Palette::for_color(&f.color).light_panel;
+    let accent = p.accent;
+    let alpha = p.alpha as u32;
+    let top = with_alpha(
+        mix(accent, 0xFFFFFF, if light { 0.30 } else { 0.09 }),
+        (alpha + 6).min(255),
+    );
+    let bottom = with_alpha(
+        mix(accent, 0x000000, if light { 0.04 } else { 0.16 }),
+        alpha,
+    );
+    let (tr, tg, tb, ta) = unpack_f(top);
+    let (br, bg, bb, ba) = unpack_f(bottom);
+    let dr = br - tr;
+    let dg = bg - tg;
+    let db = bb - tb;
+    let da = ba - ta;
+    let sheen_h = (ph * 0.55).max(1.0) + 4.0;
+    let sheen_max = if light { 70.0 } else { 24.0 } / 255.0;
+    let sw = surface.w as usize;
+    let sh_px = surface.h as usize;
+    let bits = surface.bytes_mut();
+    let x0 = (x - 1.0).floor().max(0.0) as i32;
+    let y0 = (y - 1.0).floor().max(0.0) as i32;
+    let x1 = (x + w + 1.0).ceil().min(sw as f32) as i32;
+    let y1 = (y + ph + 1.0).ceil().min(sh_px as f32) as i32;
+    for py in y0..y1 {
+        let fy = py as f32 + 0.5;
+        let ty = ((fy - y) / ph).clamp(0.0, 1.0);
+        let cr = tr + dr * ty;
+        let cg = tg + dg * ty;
+        let cb = tb + db * ty;
+        let ca = ta + da * ty;
+        let sheen = if p.sheen {
+            sheen_max * (1.0 - ((fy - y) / sheen_h).clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        for px in x0..x1 {
+            let d = round_rect_sd(px as f32 + 0.5, fy, x, y, w, ph, radius);
+            if d >= 0.5 {
+                continue;
+            }
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let a = ca * cov;
+            let (mut pr, mut pg, mut pb, mut pa) = (cr * a, cg * a, cb * a, a);
+            if sheen > 0.0 {
+                // White sheen over the glass, both premultiplied.
+                let k = 1.0 - sheen;
+                pr = sheen + pr * k;
+                pg = sheen + pg * k;
+                pb = sheen + pb * k;
+                pa = sheen + pa * k;
+            }
+            let o = (py as usize * sw + px as usize) * 4;
+            let under = bits[o + 3] as f32 / 255.0;
+            let k = 1.0 - pa;
+            bits[o] = (pb * 255.0).round().clamp(0.0, 255.0) as u8;
+            bits[o + 1] = (pg * 255.0).round().clamp(0.0, 255.0) as u8;
+            bits[o + 2] = (pr * 255.0).round().clamp(0.0, 255.0) as u8;
+            bits[o + 3] = ((pa + under * k) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Unpack an ARGB color into premultiplied-ready floats in 0..=1: `(r, g, b, a)`.
+fn unpack_f(c: u32) -> (f32, f32, f32, f32) {
+    (
+        ((c >> 16) & 0xff) as f32 / 255.0,
+        ((c >> 8) & 0xff) as f32 / 255.0,
+        (c & 0xff) as f32 / 255.0,
+        ((c >> 24) & 0xff) as f32 / 255.0,
+    )
+}
+
+/// Paint one fence surface from scratch: soft shadow, glass backdrop, overlay, icons.
 unsafe fn paint_fence(surface: &mut Surface, p: &FencePaint) {
     draw_panel_shadow(surface, &p.fence, &p.m);
+    fill_glass_backdrop(surface, p);
+    paint_overlay(surface, p);
+}
+
+/// Draw the GDI+ overlay (title, cells, scrollbar, grip) and the icons onto a surface that
+/// already holds the glass backdrop.
+unsafe fn paint_overlay(surface: &mut Surface, p: &FencePaint) {
     let Some((bmp, g)) = create_graphics(surface) else {
         return;
     };
@@ -865,7 +968,117 @@ unsafe fn paint_fence(surface: &mut Surface, p: &FencePaint) {
     blit_fence_icons(surface, p);
 }
 
+/// Everything that shapes the glass backdrop; any change there paints it again.
+#[derive(Clone, PartialEq)]
+struct BackdropKey {
+    color: String,
+    w: i32,
+    h: i32,
+    radius: i32,
+    shadow: i32,
+    alpha: u8,
+    sheen: bool,
+    accent: u32,
+    outer_w: i32,
+    outer_h: i32,
+}
+
+impl BackdropKey {
+    fn new(p: &FencePaint, outer: Rect) -> BackdropKey {
+        let f = &p.fence;
+        BackdropKey {
+            color: f.color.clone(),
+            w: p.m.panel_width(f),
+            h: p.m.panel_height(f),
+            radius: p.m.radius,
+            shadow: p.m.shadow,
+            alpha: p.alpha,
+            sheen: p.sheen,
+            accent: p.accent,
+            outer_w: outer.w,
+            outer_h: outer.h,
+        }
+    }
+}
+
+/// Everything the cached content layer shows. Hover, selection and drag highlights are left
+/// out: those are patched per cell on top of this layer.
+#[derive(Clone, PartialEq)]
+struct ContentKey {
+    backdrop: BackdropKey,
+    title: String,
+    locked: bool,
+    collapsed: bool,
+    scroll: i32,
+    m: Metrics,
+    names: Vec<String>,
+    /// Per item: it has no shell icon yet, so its cell shows a neutral placeholder.
+    missing: Vec<bool>,
+    collapse_hover: bool,
+}
+
+impl ContentKey {
+    fn new(p: &FencePaint, backdrop: &BackdropKey) -> ContentKey {
+        ContentKey {
+            backdrop: backdrop.clone(),
+            title: p.fence.title.clone(),
+            locked: p.fence.locked,
+            collapsed: p.fence.collapsed,
+            scroll: p.scroll,
+            m: p.m,
+            names: p.items.iter().map(|i| i.name.clone()).collect(),
+            missing: p
+                .items
+                .iter()
+                .map(|i| icons::icon(&i.key, p.m.icon).is_none())
+                .collect(),
+            collapse_hover: p.hover == Hot::Collapse,
+        }
+    }
+}
+
+/// Cached layers of one fence window: the glass backdrop and the content drawn on it (title,
+/// icons, labels, scrollbar, grip) with no hover, selection or drag highlight.
+struct FenceCache {
+    backdrop_key: BackdropKey,
+    backdrop: Vec<u8>,
+    content_key: Option<ContentKey>,
+    content: Vec<u8>,
+}
+
+thread_local! {
+    static CACHES: RefCell<HashMap<isize, FenceCache>> = RefCell::new(HashMap::new());
+}
+
+/// Drop the cached layers of a destroyed fence window.
+pub fn forget_fence(hwnd: HWND) {
+    CACHES.with(|c| {
+        c.borrow_mut().remove(&(hwnd.0 as isize));
+    });
+}
+
+/// Drop every cached layer (when the app exits).
+pub fn clear_backdrops() {
+    CACHES.with(|c| c.borrow_mut().clear());
+}
+
+/// Copy cached pixels into `surface` when the sizes match.
+fn copy_pixels(surface: &mut Surface, pixels: &[u8]) {
+    let dst = surface.bytes_mut();
+    if dst.len() == pixels.len() {
+        dst.copy_from_slice(pixels);
+    }
+}
+
 /// Draw a fence into its layered window and place the window at its configured position.
+///
+/// Layered caching keeps hovering and selecting cheap on a big fence:
+/// 1. the glass backdrop (shadow, colour gradient, sheen) is rasterised only when it changes,
+/// 2. the content on it (title, icons, labels, scrollbar, grip) is cached without highlights,
+/// 3. hover, selection and drag highlights are patched cell by cell: only those cells are
+///    restored from the cached backdrop and drawn again.
+///
+/// All layers live in this process's memory, one entry per fence window.
 pub fn redraw_fence(hwnd: HWND, p: &FencePaint) {
     let outer = p.m.outer_rect(&p.fence);
     // SAFETY: all GDI/GDI+ handles created below are released before returning.
@@ -873,7 +1086,110 @@ pub fn redraw_fence(hwnd: HWND, p: &FencePaint) {
         let Some(mut surface) = Surface::new(outer.w, outer.h) else {
             return;
         };
-        paint_fence(&mut surface, p);
+        let len = surface.bytes_mut().len();
+        let slot = hwnd.0 as isize;
+        let bkey = BackdropKey::new(p, outer);
+        CACHES.with(|c| {
+            c.borrow_mut().entry(slot).or_insert_with(|| FenceCache {
+                backdrop_key: bkey.clone(),
+                backdrop: Vec::new(),
+                content_key: None,
+                content: Vec::new(),
+            });
+        });
+        let backdrop_hit = CACHES.with(|c| {
+            let map = c.borrow();
+            map.get(&slot)
+                .is_some_and(|e| e.backdrop_key == bkey && e.backdrop.len() == len)
+        });
+        if !backdrop_hit {
+            draw_panel_shadow(&mut surface, &p.fence, &p.m);
+            fill_glass_backdrop(&mut surface, p);
+            let pixels = surface.bytes_mut().to_vec();
+            CACHES.with(|c| {
+                if let Some(e) = c.borrow_mut().get_mut(&slot) {
+                    e.backdrop_key = bkey.clone();
+                    e.backdrop = pixels;
+                    e.content_key = None;
+                    e.content = Vec::new();
+                }
+            });
+        }
+        // The drop indicator lies over the cells, so paint the whole overlay over the cached
+        // backdrop while an icon is dragged over a fence.
+        if p.drop_slot.is_some() {
+            CACHES.with(|c| {
+                let map = c.borrow();
+                if let Some(e) = map.get(&slot) {
+                    copy_pixels(&mut surface, &e.backdrop);
+                }
+            });
+            paint_overlay(&mut surface, p);
+            push_surface(hwnd, &surface, outer.x, outer.y);
+            return;
+        }
+        let ckey = ContentKey::new(p, &bkey);
+        let content_hit = CACHES.with(|c| {
+            let map = c.borrow();
+            map.get(&slot)
+                .is_some_and(|e| e.content_key.as_ref() == Some(&ckey) && e.content.len() == len)
+        });
+        if content_hit {
+            CACHES.with(|c| {
+                let map = c.borrow();
+                if let Some(e) = map.get(&slot) {
+                    copy_pixels(&mut surface, &e.content);
+                }
+            });
+        } else {
+            CACHES.with(|c| {
+                let map = c.borrow();
+                if let Some(e) = map.get(&slot) {
+                    copy_pixels(&mut surface, &e.backdrop);
+                }
+            });
+            // The content layer leaves out every hover, selection and drag highlight; only a
+            // hover on the collapse button is part of it (it changes the chevron).
+            let mut still = p.clone();
+            still.hover = if p.hover == Hot::Collapse {
+                Hot::Collapse
+            } else {
+                Hot::None
+            };
+            still.selected = None;
+            still.drag_source = None;
+            still.drop_slot = None;
+            paint_overlay(&mut surface, &still);
+            let pixels = surface.bytes_mut().to_vec();
+            CACHES.with(|c| {
+                if let Some(e) = c.borrow_mut().get_mut(&slot) {
+                    e.content_key = Some(ckey.clone());
+                    e.content = pixels;
+                }
+            });
+        }
+        // Patch only the cells that carry a highlight now.
+        let mut cells: Vec<usize> = Vec::new();
+        if let Hot::Icon(i) = p.hover {
+            cells.push(i);
+        }
+        if let Some(i) = p.selected {
+            cells.push(i);
+        }
+        if let Some(i) = p.drag_source {
+            cells.push(i);
+        }
+        cells.retain(|i| *i < p.items.len());
+        cells.sort_unstable();
+        cells.dedup();
+        if !cells.is_empty() {
+            CACHES.with(|c| {
+                let map = c.borrow();
+                if let Some(e) = map.get(&slot) {
+                    patch_cells(&mut surface, p, &e.backdrop, &cells);
+                }
+            });
+        }
         push_surface(hwnd, &surface, outer.x, outer.y);
     }
 }
@@ -939,8 +1255,9 @@ pub fn redraw_guide(hwnd: HWND, g: &crate::layout::Guide, scale: f32) {
     }
 }
 
-/// GDI+ pass for a fence: glass panel, sheen, border, title bar, cell highlights, labels,
-/// scrollbar and resize grip. Icons are composited afterwards by [`blit_fence_icons`].
+/// GDI+ pass for a fence: border, title bar, cell highlights, labels, scrollbar and resize
+/// grip, drawn over the backdrop filled by [`fill_glass_backdrop`]. Icons are composited
+/// afterwards by [`blit_fence_icons`].
 unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
     let f = &p.fence;
     let m = &p.m;
@@ -951,74 +1268,8 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
     let w = m.panel_width(f) as f32;
     let ph = m.panel_height(f) as f32;
     let radius = m.radius as f32;
-    let accent = p.accent;
-    let alpha = p.alpha as u32;
     let pal = Palette::for_color(&f.color);
     let light = pal.light_panel;
-
-    // Glass panel: one translucent accent color with a slight vertical tint, so the desktop
-    // wallpaper shows through.
-    let top = with_alpha(
-        mix(accent, 0xFFFFFF, if light { 0.30 } else { 0.09 }),
-        (alpha + 6).min(255),
-    );
-    let bottom = with_alpha(
-        mix(accent, 0x000000, if light { 0.04 } else { 0.16 }),
-        alpha,
-    );
-    let panel = round_rect_path(x0, y0, w, ph, radius);
-    let rect = RectF {
-        X: x0,
-        Y: y0,
-        Width: w,
-        Height: ph,
-    };
-    let mut grad: *mut GpLineGradient = null_mut();
-    if GdipCreateLineBrushFromRect(
-        &rect,
-        top,
-        bottom,
-        LinearGradientModeVertical,
-        WrapModeTile,
-        &mut grad,
-    )
-    .0 == 0
-    {
-        GdipFillPath(g, grad as *mut GpBrush, panel);
-        GdipDeleteBrush(grad as *mut GpBrush);
-    } else {
-        fill_path(g, panel, bottom);
-    }
-
-    // Glass sheen: a soft white glow from the top edge, clipped to the rounded panel.
-    if p.sheen {
-        let sheen_h = (ph * 0.55).max(1.0);
-        GdipSetClipPath(g, panel, CombineModeReplace);
-        let sheen_rect = RectF {
-            X: x0,
-            Y: y0,
-            Width: w,
-            // Slightly taller than the filled area so the last row lands at near-zero alpha
-            // instead of wrapping around to the bright start colour.
-            Height: sheen_h + 4.0,
-        };
-        let mut sheen: *mut GpLineGradient = null_mut();
-        let sheen_alpha = if light { 70 } else { 24 };
-        if GdipCreateLineBrushFromRect(
-            &sheen_rect,
-            argb(sheen_alpha, 255, 255, 255),
-            argb(0, 255, 255, 255),
-            LinearGradientModeVertical,
-            WrapModeTile,
-            &mut sheen,
-        )
-        .0 == 0
-        {
-            GdipFillRectangle(g, sheen as *mut GpBrush, x0, y0, w, sheen_h);
-            GdipDeleteBrush(sheen as *mut GpBrush);
-        }
-        let _ = GdipResetClip(g);
-    }
 
     // Hairline glass border: bright at the top, fading toward the bottom.
     let (border_top, border_bottom) = if light {
@@ -1146,7 +1397,6 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
     }
 
     if f.collapsed {
-        GdipDeletePath(panel);
         return;
     }
 
@@ -1195,86 +1445,8 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
         );
     }
 
-    let cell_w = m.cell_w as f32;
-    let cell_h = m.cell_h as f32;
-    let inset = 2.0 * s;
-    let icon_px = m.icon as f32;
-    for (i, item) in p.items.iter().enumerate() {
-        let cell = layout::cell_rect(i, p.scroll, cols, m);
-        let cx = x0 + cell.x as f32;
-        let cy = y0 + cell.y as f32;
-        if cy + cell_h <= body_top || cy >= body_bottom {
-            continue;
-        }
-        if p.drag_source == Some(i) {
-            fill_round(
-                g,
-                cx + inset,
-                cy + inset,
-                cell_w - 2.0 * inset,
-                cell_h - 2.0 * inset,
-                9.0 * s,
-                pal.ink(16),
-            );
-            continue;
-        }
-        if p.selected == Some(i) {
-            // Selection uses a translucent light box.
-            fill_round(
-                g,
-                cx + inset,
-                cy + inset,
-                cell_w - 2.0 * inset,
-                cell_h - 2.0 * inset,
-                9.0 * s,
-                pal.ink(46),
-            );
-            stroke_round(
-                g,
-                cx + inset,
-                cy + inset,
-                cell_w - 2.0 * inset,
-                cell_h - 2.0 * inset,
-                9.0 * s,
-                pal.ink(160),
-                1.2 * s,
-            );
-        } else if p.hover == Hot::Icon(i) {
-            fill_round(
-                g,
-                cx + inset,
-                cy + inset,
-                cell_w - 2.0 * inset,
-                cell_h - 2.0 * inset,
-                9.0 * s,
-                pal.ink(24),
-            );
-        }
-        // Neutral placeholder while the shell has no icon (or when it failed to load).
-        if icons::icon(&item.key, m.icon).is_none() {
-            let ix = cx + (cell_w - icon_px) / 2.0;
-            let iy = cy + 4.0 * s;
-            fill_round(
-                g,
-                ix + 5.0 * s,
-                iy + 5.0 * s,
-                icon_px - 10.0 * s,
-                icon_px - 10.0 * s,
-                9.0 * s,
-                pal.ink(40),
-            );
-        }
-        draw_label(
-            g,
-            &item.name,
-            m,
-            cx,
-            cy,
-            cell_w,
-            pal.text,
-            pal.text_shadow,
-            false,
-        );
+    for i in 0..p.items.len() {
+        draw_cell(g, p, i, cols, &pal, body_top, body_bottom);
     }
 
     // Drop indicator
@@ -1300,7 +1472,126 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
     }
     let _ = GdipResetClip(g);
 
-    // Scrollbar
+    draw_scrollbar(g, p, x0, w, body_top, body_bottom, &pal);
+    draw_grip(g, p, x0, y0, w, ph, &pal);
+}
+
+/// Draw one grid cell in the body pass: its highlight box, the neutral placeholder while no
+/// icon is loaded, and the label. Highlight priority matches the app: drag source, selection,
+/// then hover.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_cell(
+    g: *mut GpGraphics,
+    p: &FencePaint,
+    i: usize,
+    cols: usize,
+    pal: &Palette,
+    body_top: f32,
+    body_bottom: f32,
+) {
+    let m = &p.m;
+    let s = m.scale;
+    let x0 = m.shadow as f32;
+    let y0 = m.shadow as f32;
+    let Some(item) = p.items.get(i) else {
+        return;
+    };
+    let cell = layout::cell_rect(i, p.scroll, cols, m);
+    let cx = x0 + cell.x as f32;
+    let cy = y0 + cell.y as f32;
+    let cell_w = m.cell_w as f32;
+    let cell_h = m.cell_h as f32;
+    if cy + cell_h <= body_top || cy >= body_bottom {
+        return;
+    }
+    let inset = 2.0 * s;
+    let icon_px = m.icon as f32;
+    if p.drag_source == Some(i) {
+        fill_round(
+            g,
+            cx + inset,
+            cy + inset,
+            cell_w - 2.0 * inset,
+            cell_h - 2.0 * inset,
+            9.0 * s,
+            pal.ink(16),
+        );
+        return;
+    }
+    if p.selected == Some(i) {
+        // Selection uses a translucent light box.
+        fill_round(
+            g,
+            cx + inset,
+            cy + inset,
+            cell_w - 2.0 * inset,
+            cell_h - 2.0 * inset,
+            9.0 * s,
+            pal.ink(46),
+        );
+        stroke_round(
+            g,
+            cx + inset,
+            cy + inset,
+            cell_w - 2.0 * inset,
+            cell_h - 2.0 * inset,
+            9.0 * s,
+            pal.ink(160),
+            1.2 * s,
+        );
+    } else if p.hover == Hot::Icon(i) {
+        fill_round(
+            g,
+            cx + inset,
+            cy + inset,
+            cell_w - 2.0 * inset,
+            cell_h - 2.0 * inset,
+            9.0 * s,
+            pal.ink(24),
+        );
+    }
+    // Neutral placeholder while the shell has no icon (or when it failed to load).
+    if icons::icon(&item.key, m.icon).is_none() {
+        let ix = cx + (cell_w - icon_px) / 2.0;
+        let iy = cy + 4.0 * s;
+        fill_round(
+            g,
+            ix + 5.0 * s,
+            iy + 5.0 * s,
+            icon_px - 10.0 * s,
+            icon_px - 10.0 * s,
+            9.0 * s,
+            pal.ink(40),
+        );
+    }
+    draw_label(
+        g,
+        &item.name,
+        m,
+        cx,
+        cy,
+        cell_w,
+        pal.text,
+        pal.text_shadow,
+        false,
+    );
+}
+
+/// Draw the scrollbar track and thumb on the right edge of the body.
+unsafe fn draw_scrollbar(
+    g: *mut GpGraphics,
+    p: &FencePaint,
+    x0: f32,
+    w: f32,
+    body_top: f32,
+    body_bottom: f32,
+    pal: &Palette,
+) {
+    let f = &p.fence;
+    let m = &p.m;
+    let s = m.scale;
+    let n = p.items.len();
+    let cols = layout::cols(f, m);
     let max_scroll = layout::max_scroll(f, n, m);
     if max_scroll > 0 && body_bottom - body_top > 24.0 * s {
         let track_x = x0 + w - 8.0 * s;
@@ -1323,27 +1614,37 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
             pal.ink(125),
         );
     }
+}
 
-    // Resize grip: three short diagonal lines in the bottom-right corner.
-    if !f.locked {
-        let right = x0 + w;
-        let bottom = y0 + ph;
-        for i in 0..3 {
-            let off = (5.5 + i as f32 * 4.5) * s;
-            line(
-                g,
-                right - off - 5.0 * s,
-                bottom - 6.0 * s,
-                right - 6.0 * s,
-                bottom - off - 5.0 * s,
-                pal.ink(60 + i as u32 * 22),
-                1.4 * s,
-                true,
-            );
-        }
+/// Draw the resize grip: three short diagonal lines in the bottom-right corner.
+unsafe fn draw_grip(
+    g: *mut GpGraphics,
+    p: &FencePaint,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    ph: f32,
+    pal: &Palette,
+) {
+    if p.fence.locked {
+        return;
     }
-
-    GdipDeletePath(panel);
+    let s = p.m.scale;
+    let right = x0 + w;
+    let bottom = y0 + ph;
+    for i in 0..3 {
+        let off = (5.5 + i as f32 * 4.5) * s;
+        line(
+            g,
+            right - off - 5.0 * s,
+            bottom - 6.0 * s,
+            right - 6.0 * s,
+            bottom - off - 5.0 * s,
+            pal.ink(60 + i as u32 * 22),
+            1.4 * s,
+            true,
+        );
+    }
 }
 
 /// Composite every visible fence icon over the finished panel.
@@ -1353,7 +1654,6 @@ fn blit_fence_icons(surface: &Surface, p: &FencePaint) {
         return;
     }
     let m = &p.m;
-    let s = m.scale;
     let x0 = m.shadow as f32;
     let y0 = m.shadow as f32;
     let w = m.panel_width(f) as f32;
@@ -1366,36 +1666,149 @@ fn blit_fence_icons(surface: &Surface, p: &FencePaint) {
         (x0 + w).round() as i32,
         body_bottom.round() as i32,
     ];
+    for i in 0..p.items.len() {
+        // SAFETY: blits into our own surface buffer with a valid icon.
+        unsafe {
+            blit_cell_icon(surface, p, i, cols, clip);
+        }
+    }
+}
+
+/// Blit the shell icon of cell `i` into the surface, clipped to the body viewport.
+unsafe fn blit_cell_icon(surface: &Surface, p: &FencePaint, i: usize, cols: usize, clip: [i32; 4]) {
+    if p.drag_source == Some(i) {
+        return;
+    }
+    let m = &p.m;
+    let s = m.scale;
+    let x0 = m.shadow as f32;
+    let y0 = m.shadow as f32;
+    let body_top = y0 + m.title_h as f32;
+    let body_bottom = y0 + m.panel_height(&p.fence) as f32;
     let cell_w = m.cell_w as f32;
     let cell_h = m.cell_h as f32;
     let icon_px = m.icon as f32;
-    for (i, item) in p.items.iter().enumerate() {
-        if p.drag_source == Some(i) {
-            continue;
+    let cell = layout::cell_rect(i, p.scroll, cols, m);
+    let cx = x0 + cell.x as f32;
+    let cy = y0 + cell.y as f32;
+    if cy + cell_h <= body_top || cy >= body_bottom {
+        return;
+    }
+    let Some(item) = p.items.get(i) else {
+        return;
+    };
+    let Some(img) = icons::icon(&item.key, m.icon) else {
+        return;
+    };
+    let ix = (cx + (cell_w - icon_px) / 2.0).round() as i32;
+    let iy = (cy + 4.0 * s).round() as i32;
+    // SAFETY: the surface buffer is valid for the duration of the call and clipped.
+    // Flat blit: the icon's drop shadow would darken the label under it.
+    icons::blit_flat_clipped(
+        surface.bits as *mut u8,
+        surface.w,
+        surface.h,
+        &img,
+        ix,
+        iy,
+        clip,
+    );
+}
+
+/// Redraw the given cells of `surface` on top of the cached content layer: restore their
+/// pixels from the backdrop, draw box, placeholder, scrollbar and grip with GDI+, then blit
+/// their icons. Cells are disjoint, so the order between them does not matter.
+unsafe fn patch_cells(surface: &mut Surface, p: &FencePaint, backdrop: &[u8], cells: &[usize]) {
+    let f = &p.fence;
+    let m = &p.m;
+    let x0 = m.shadow as f32;
+    let y0 = m.shadow as f32;
+    let w = m.panel_width(f);
+    let ph = m.panel_height(f);
+    let cols = layout::cols(f, m);
+    let body_top = (y0 + m.title_h as f32).round() as i32;
+    let body_bottom = (y0 + ph as f32).round() as i32;
+    if body_bottom <= body_top {
+        return;
+    }
+    let view = Rect::new(x0.round() as i32, body_top, w, body_bottom - body_top);
+    let sw = surface.w as usize;
+    let sh_px = surface.h as usize;
+    let mut restored: Vec<Rect> = Vec::with_capacity(cells.len());
+    {
+        let bits = surface.bytes_mut();
+        for &i in cells {
+            let c = layout::cell_rect(i, p.scroll, cols, m);
+            let cell = Rect::new(x0 as i32 + c.x, y0 as i32 + c.y, c.w, c.h);
+            let Some(r) = cell.intersection(&view) else {
+                continue;
+            };
+            let xa = r.x.max(0);
+            let ya = r.y.max(0);
+            let x1 = (r.x + r.w).min(sw as i32);
+            let y1 = (r.y + r.h).min(sh_px as i32);
+            if xa >= x1 || ya >= y1 {
+                continue;
+            }
+            for y in ya..y1 {
+                let o = (y as usize * sw + xa as usize) * 4;
+                let n = (x1 - xa) as usize * 4;
+                if o + n <= bits.len() && o + n <= backdrop.len() {
+                    bits[o..o + n].copy_from_slice(&backdrop[o..o + n]);
+                }
+            }
+            restored.push(Rect::new(xa, ya, x1 - xa, y1 - ya));
         }
-        let cell = layout::cell_rect(i, p.scroll, cols, m);
-        let cx = x0 + cell.x as f32;
-        let cy = y0 + cell.y as f32;
-        if cy + cell_h <= body_top || cy >= body_bottom {
-            continue;
-        }
-        let Some(img) = icons::icon(&item.key, m.icon) else {
-            continue;
-        };
-        let ix = (cx + (cell_w - icon_px) / 2.0).round() as i32;
-        let iy = (cy + 4.0 * s).round() as i32;
-        // SAFETY: the surface buffer is valid for the duration of the call and clipped.
-        // Flat blit: the icon's drop shadow would darken the label under it.
-        unsafe {
-            icons::blit_flat_clipped(
-                surface.bits as *mut u8,
-                surface.w,
-                surface.h,
-                &img,
-                ix,
-                iy,
-                clip,
-            );
+    }
+    let pal = Palette::for_color(&f.color);
+    let Some((bmp, g)) = create_graphics(surface) else {
+        return;
+    };
+    let _ = GdipSetClipRect(
+        g,
+        x0,
+        body_top as f32,
+        w as f32,
+        (body_bottom - body_top) as f32,
+        CombineModeReplace,
+    );
+    for &i in cells {
+        draw_cell(g, p, i, cols, &pal, body_top as f32, body_bottom as f32);
+    }
+    // Scrollbar and grip sit above the cells, but the cached content still holds them
+    // everywhere else: draw them again only inside the restored rectangles.
+    for r in &restored {
+        let _ = GdipSetClipRect(
+            g,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            r.h as f32,
+            CombineModeReplace,
+        );
+        draw_scrollbar(
+            g,
+            p,
+            x0,
+            w as f32,
+            body_top as f32,
+            body_bottom as f32,
+            &pal,
+        );
+        draw_grip(g, p, x0, y0, w as f32, ph as f32, &pal);
+    }
+    let _ = GdipResetClip(g);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(bmp as *mut GpImage);
+    if !f.collapsed {
+        let clip = [
+            x0.round() as i32,
+            body_top,
+            (x0 + w as f32).round() as i32,
+            body_bottom,
+        ];
+        for &i in cells {
+            blit_cell_icon(surface, p, i, cols, clip);
         }
     }
 }
