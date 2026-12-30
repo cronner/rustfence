@@ -4,6 +4,15 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.3] - 2026-12-30
+
+### Rettet
+
+- Quick-hide (`Ctrl+Alt+Space` eller dobbeltklik på det tomme skrivebord) viser ikke længere
+  Explorer-ikonerne. Når «Hide the Windows desktop icons» er slået til, forbliver
+  Explorer-ikonerne skjult, så skrivebordet er enten rammer eller tomt.
+- Dobbeltklik-hooket styres nu kun af indstillingen for dobbeltklik.
+
 ## [2026.12.2] - 2026-12-30
 
 ### Tilføjet

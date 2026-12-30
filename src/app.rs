@@ -275,6 +275,11 @@ impl App {
         }
     }
 
+    /// True when the user wants Explorer's own desktop icons hidden while RustFence runs.
+    pub(crate) fn hides_explorer_icons(&self) -> bool {
+        self.cfg.hide_desktop_icons && !self.no_hide_icons
+    }
+
     /// Clear the selection and scroll offset of one fence view.
     pub(crate) fn reset_view(&mut self, id: u64) {
         if let Some(v) = self.views.get_mut(&id) {
@@ -1516,7 +1521,9 @@ fn finish_drag(app: &mut App, effects: &mut Vec<Effect>) {
 // Peek, desktop icon visibility, mouse hook, shutdown
 
 pub(crate) fn sync_icons_visibility(app: &mut App) {
-    let want_hidden = !app.peek && app.cfg.hide_desktop_icons && !app.no_hide_icons;
+    // Quick-hide only hides the fences. Explorer's icons stay hidden as long as the user wants
+    // them hidden, so the desktop is either fences or nothing.
+    let want_hidden = app.hides_explorer_icons();
     let list = app.layer.list_window();
     if list.0.is_null() {
         // No Explorer icon list: we never hide icons, and the overlay must not take clicks.
@@ -1581,7 +1588,6 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
         .collect();
     effects.push(Effect::ShowFences { handles, show: !on });
     sync_icons_visibility(app);
-    update_mouse_hook(app);
     if !on {
         effects.push(Effect::RedrawAll);
     }
@@ -1589,7 +1595,9 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
 }
 
 pub(crate) fn update_mouse_hook(app: &mut App) {
-    let want = app.cfg.double_click_peek || app.peek;
+    // The hook is only for the double-click toggle; quick-hide from the hotkey, tray or CLI
+    // must keep working when the user has turned double-click off.
+    let want = app.cfg.double_click_peek;
     match (want, app.hook) {
         (true, None) => {
             // SAFETY: installs a low-level mouse hook whose callback only reads state and posts
@@ -1620,7 +1628,8 @@ fn is_desktop_surface(hwnd: HWND) -> bool {
 }
 
 /// Low-level mouse hook: notices double-clicks on the empty desktop and asks the main window
-/// to toggle quick-hide. Works whether or not Explorer's icons are hidden.
+/// to toggle quick-hide. Double-clicks on Explorer's own icons are left to Explorer when those
+/// icons are visible next to the fences.
 unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONDOWN {
         // SAFETY: for HC_ACTION with a mouse message, lParam points to an MSLLHOOKSTRUCT.
@@ -1649,9 +1658,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> 
                         return None;
                     }
                     // While Explorer's own icons are visible next to our windows, a
-                    // double-click on one of them belongs to Explorer, not to us.
-                    let explorer_icons_visible =
-                        !app.peek && (!app.cfg.hide_desktop_icons || app.no_hide_icons);
+                    // double-click on them belongs to Explorer, not to us.
+                    let explorer_icons_visible = !app.hides_explorer_icons();
                     if explorer_icons_visible
                         && matches!(under_class.as_str(), "SHELLDLL_DefView" | "SysListView32")
                     {
