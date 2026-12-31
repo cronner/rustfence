@@ -4,6 +4,26 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2026.12.7] - 2026-12-31
+
+### Tilføjet
+
+- Ikoner indlæses i baggrunden, så en stor ramme vises med det samme og får ikonerne få øjeblikke
+  efter. Færdige ikoner gemmes og genbruges mellem kørsler i `%APPDATA%\RustFence\icon-cache`.
+- Jævn rulning: baggrunden (skygge, glas og glans) genbruges fra cachen, så rulning kun tegner
+  titel, celler og rullepind på ny.
+- Kort animation, når en ramme klappes sammen eller udfoldes, og når rammerne skjules eller vises
+  med quick-hide.
+- Flere udseende-valg: farve på titeltekst og kant, styrke på skygge og glans samt temaerne
+  Default, Soft og Bold.
+- CLI og MCP: `fence lock-all`, `fence unlock-all`, `look get` og `look set` samt værktøjerne
+  `lock_fences`, `get_look` og `set_look`.
+
+### Ændret
+
+- En låst ramme vises tydeligere med et låse-mærke i en lille baggrund i titlen.
+- Rullepind og størrelsesgreb tegnes oven på det gemte indholdslag.
+
 ## [2026.12.6] - 2026-12-30
 
 ### Ændret

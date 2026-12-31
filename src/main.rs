@@ -524,6 +524,8 @@ fn real_main() -> i32 {
     };
     let overlay = app::create_overlay(layer.defview_window());
 
+    crate::icons::set_cache_dir(config_dir.join("icon-cache"));
+    crate::icons::set_notify(top.0 as isize, app::WM_ICONS_READY);
     let state = app::App::new(
         cfg,
         desktop_items,
@@ -646,6 +648,8 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             accent: model::color_rgb(&f.color),
             alpha: cfg.fence_opacity(f),
             sheen: cfg.look.sheen,
+            anim_height: None,
+            fade: 255,
         };
         let Some((w, h, pixels)) = paint::render_fence_preview(&p, 0x2B2F52) else {
             println!("fence {}: render failed", f.id);
@@ -678,6 +682,7 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             m: *area_m,
             hover: false,
             selected: false,
+            fade: 255,
         };
         let Some((w, h, pixels)) = paint::render_free_icon_preview(&p, key, 0x2B2F52) else {
             println!("free icon {i}: render failed");

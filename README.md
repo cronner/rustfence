@@ -47,11 +47,15 @@ uden installation.
   emerald, amber, rose, cyan, light, teal glass eller din egen `#RRGGBB` / `#AARRGGBB`).
 - Udseende-indstillinger: panel-gennemsigtighed (fælles eller pr. ramme), hjørner,
   ikonstørrelse (32–64 px), titel- og etiketstørrelse, centreret eller venstrejusteret titel,
-  skygge, glas-glans og ikonetiketter til eller fra.
+  skygge og glas-glans med styrke, farve på titel og kant, ikonetiketter til eller fra samt
+  temaerne Default, Soft og Bold.
 - Træk ikoner mellem rammer eller tilbage til skrivebordet.
 - Træk og skaler rammer med snapping til kanter og til hinanden.
-- Lås, klap sammen eller ekspander en ramme. I indstillingsvinduet kan du låse eller låse op
-  for alle rammer på én gang.
+- Lås, klap sammen eller ekspander en ramme. Lås/oplås også alle rammer på én gang fra
+  højreklik-mapperne og indstillingsvinduet.
+- Ikoner indlæses i baggrunden og gemmes i en lokal ikon-cache, så store rammer vises med det
+  samme. Rulning genbruger det gemte indhold og tegner kun de nye rækker. Klap sammen, udfold
+  og quick-hide har en kort animation.
 - Sorter efter navn, dato, type eller størrelse.
 - Indstillingsvindue: klik på bakkeikonet eller vælg «Settings…» i en menu.
 - `Ctrl+Alt+Space` (eller dobbeltklik på det tomme skrivebord) viser eller skjuler rammerne.
@@ -69,12 +73,15 @@ uden installation.
     rustfence-cli fence list
     rustfence-cli fence create --title "Arbejde" --color blue
     rustfence-cli fence update Arbejde --opacity 80 --locked
+    rustfence-cli fence lock-all
+    rustfence-cli look get
+    rustfence-cli look set --preset soft --title-color "#FFD166"
     rustfence-cli item move "Rapport.docx" --to Arbejde
     rustfence-cli organize
 
 Se alle kommandoer med `rustfence-cli --help`.
 
-`rustfence-cli mcp` starter en MCP-server over stdin/stdout (JSON-RPC 2.0) med 12 værktøjer,
+`rustfence-cli mcp` starter en MCP-server over stdin/stdout (JSON-RPC 2.0) med 15 værktøjer,
 så AI-assistenter kan læse og ændre skrivebordet. Registrér den fx med:
 
     claude mcp add rustfence -- rustfence-cli mcp
@@ -84,8 +91,9 @@ så AI-assistenter kan læse og ændre skrivebordet. Registrér den fx med:
 Klik på bakkeikonet (eller højreklik og vælg «Settings…»), eller kør `rustfence --settings`,
 for at åbne indstillingsvinduet. Her ændrer du rammer, ikoner og skrivebordsmuligheder med
 mus og tastatur. Gruppen «Appearance» styrer, hvordan alle rammer ser ud (gennemsigtighed,
-hjørner, ikon- og tekststørrelse, skygge, glans og etiketter). «Lock all» og «Unlock all»
-låser eller åbner alle rammer. Ændringer gemmes med det samme.
+hjørner, ikon- og tekststørrelse, skygge og glans med styrke, titel- og kantfarve, temaer og
+etiketter). «Lock all» og «Unlock all» låser eller åbner alle rammer. Ændringer gemmes med det
+samme.
 
 Config ligger i `%APPDATA%\RustFence\config.json`. Brug `--config <sti>` for en anden fil.
 

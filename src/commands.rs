@@ -170,6 +170,64 @@ fn valid_color(s: &str) -> bool {
         || model::parse_hex_color(s).is_some()
 }
 
+fn look_json(l: &model::Look) -> Value {
+    json!({
+        "corner_radius": l.corner_radius,
+        "shadow": l.shadow,
+        "shadow_strength": l.shadow_strength,
+        "sheen": l.sheen,
+        "sheen_strength": l.sheen_strength,
+        "icon_size": l.icon_size,
+        "title_scale": l.title_scale,
+        "label_scale": l.label_scale,
+        "center_title": l.center_title,
+        "show_labels": l.show_labels,
+        "title_color": l.title_color,
+        "border_color": l.border_color,
+    })
+}
+
+/// Optional integer argument in a closed range.
+fn arg_u8_range(args: &Value, key: &str, min: u8, max: u8) -> Result<Option<u8>, Value> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= min as u64 && n <= max as u64 => Ok(Some(n as u8)),
+            _ => Err(ipc_err("invalid", &format!("{key} must be {min}-{max}"))),
+        },
+    }
+}
+
+/// Optional boolean argument.
+fn arg_bool(args: &Value, key: &str) -> Result<Option<bool>, Value> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ipc_err("invalid", &format!("{key} must be true or false"))),
+    }
+}
+
+/// Optional `#RRGGBB` argument; empty or "auto" clears it back to the automatic color.
+fn arg_rgb(args: &Value, key: &str) -> Result<Option<String>, Value> {
+    let bad = || ipc_err("invalid", &format!("{key} must be #RRGGBB or auto"));
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                Ok(Some(String::new()))
+            } else if model::parse_rgb_hex(t).is_some() {
+                Ok(Some(t.to_string()))
+            } else {
+                Err(bad())
+            }
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
 fn arg_i32(args: &Value, key: &str) -> Option<i32> {
     args.get(key)
         .and_then(Value::as_i64)
@@ -488,6 +546,102 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
                 effects,
             )
         }
+        "fence.lock_all" => {
+            let locked = match args.get("locked") {
+                None => true,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        return (ipc_err("invalid", "locked must be true or false"), effects);
+                    }
+                },
+            };
+            let changed = app.cfg.set_all_locked(locked);
+            if changed {
+                effects.push(Effect::SaveConfig);
+                effects.push(Effect::RedrawAll);
+            }
+            (
+                ipc_ok(json!({
+                    "locked": locked,
+                    "changed": changed,
+                    "count": app.cfg.fences.len(),
+                })),
+                effects,
+            )
+        }
+        "look.get" => (ipc_ok(json!({"look": look_json(&app.cfg.look)})), effects),
+        "look.set" => {
+            // Apply a preset first, then individual fields, so one call can do both. Nothing
+            // changes unless every argument is valid.
+            let mut next = app.cfg.look.clone();
+            if let Some(p) = args.get("preset") {
+                let Some(name) = p.as_str() else {
+                    return (ipc_err("invalid", "preset must be a string"), effects);
+                };
+                match model::Look::preset(name) {
+                    Some(look) => next = look,
+                    None => {
+                        return (
+                            ipc_err("invalid", "Unknown preset (use default, soft or bold)"),
+                            effects,
+                        );
+                    }
+                }
+            }
+            let parsed = (|| -> Result<(), Value> {
+                if let Some(v) = arg_u8_range(args, "corner_radius", 0, 28)? {
+                    next.corner_radius = v;
+                }
+                if let Some(v) = arg_u8_range(args, "icon_size", 24, 96)? {
+                    next.icon_size = v;
+                }
+                if let Some(v) = arg_u8_range(args, "title_scale", 70, 160)? {
+                    next.title_scale = v;
+                }
+                if let Some(v) = arg_u8_range(args, "label_scale", 70, 160)? {
+                    next.label_scale = v;
+                }
+                if let Some(v) = arg_u8_range(args, "shadow_strength", 0, 100)? {
+                    next.shadow_strength = v;
+                }
+                if let Some(v) = arg_u8_range(args, "sheen_strength", 0, 100)? {
+                    next.sheen_strength = v;
+                }
+                if let Some(v) = arg_bool(args, "shadow")? {
+                    next.shadow = v;
+                }
+                if let Some(v) = arg_bool(args, "sheen")? {
+                    next.sheen = v;
+                }
+                if let Some(v) = arg_bool(args, "center_title")? {
+                    next.center_title = v;
+                }
+                if let Some(v) = arg_bool(args, "show_labels")? {
+                    next.show_labels = v;
+                }
+                if let Some(v) = arg_rgb(args, "title_color")? {
+                    next.title_color = v;
+                }
+                if let Some(v) = arg_rgb(args, "border_color")? {
+                    next.border_color = v;
+                }
+                Ok(())
+            })();
+            if let Err(e) = parsed {
+                return (e, effects);
+            }
+            let changed = next != app.cfg.look;
+            if changed {
+                app.cfg.look = next;
+                effects.push(Effect::SaveConfig);
+                effects.push(Effect::RedrawAll);
+            }
+            (
+                ipc_ok(json!({"look": look_json(&app.cfg.look), "changed": changed})),
+                effects,
+            )
+        }
         "view.set" => {
             let state = args.get("state").and_then(Value::as_str).unwrap_or("");
             match state {
@@ -509,6 +663,31 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn look_arguments_are_validated_strictly() {
+        let ok = json!({"corner_radius": 18, "shadow_strength": 100, "shadow": true});
+        assert_eq!(arg_u8_range(&ok, "corner_radius", 0, 28), Ok(Some(18)));
+        assert_eq!(arg_u8_range(&ok, "shadow_strength", 0, 100), Ok(Some(100)));
+        assert!(arg_u8_range(&json!({"corner_radius": 29}), "corner_radius", 0, 28).is_err());
+        assert!(arg_u8_range(&json!({"icon_size": 48.5}), "icon_size", 24, 96).is_err());
+        assert_eq!(arg_bool(&ok, "shadow"), Ok(Some(true)));
+        assert!(arg_bool(&json!({"shadow": 1}), "shadow").is_err());
+        assert_eq!(
+            arg_rgb(&json!({"title_color": "#FFD166"}), "title_color"),
+            Ok(Some("#FFD166".to_string()))
+        );
+        assert_eq!(
+            arg_rgb(&json!({"title_color": "auto"}), "title_color"),
+            Ok(Some(String::new()))
+        );
+        assert!(arg_rgb(&json!({"border_color": "#12345"}), "border_color").is_err());
+        assert!(arg_rgb(&json!({"border_color": 123}), "border_color").is_err());
+        let look = model::Look::preset("soft").unwrap();
+        let v = look_json(&look);
+        assert_eq!(v["corner_radius"], 20);
+        assert_eq!(v["shadow_strength"], 36);
+    }
 
     #[test]
     fn item_and_fence_queries_resolve_by_name_and_title() {

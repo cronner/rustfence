@@ -32,7 +32,7 @@ const DEFAULT_TIMEOUT_MS: u32 = 15_000;
 
 /// CLI usage line and short help for every command: the single source for `--help`,
 /// `describe` and the command list in `skill`.
-const COMMANDS: [(&str, &str); 14] = [
+const COMMANDS: [(&str, &str); 18] = [
     ("status", ""),
     ("fence list", ""),
     ("fence get <fence>", ""),
@@ -46,6 +46,13 @@ const COMMANDS: [(&str, &str); 14] = [
     ),
     ("fence delete <fence>", ""),
     ("fence sort <fence> [--by name|date|type|size] [--desc]", ""),
+    ("fence lock-all", ""),
+    ("fence unlock-all", ""),
+    ("look get", ""),
+    (
+        "look set [--preset default|soft|bold] [--corner N] [--icon N] [--title-size N] [--label-size N] [--title-color C] [--border-color C] [--shadow-strength N] [--sheen-strength N]",
+        "",
+    ),
     ("item list [--fence F]", ""),
     ("item move <item> --to <fence|desktop> [--slot N]", ""),
     ("organize", ""),
@@ -369,6 +376,12 @@ fn build_action(rest: &[String]) -> Result<Action, String> {
                     args.insert("fence".into(), fence_ref(&one_fence()?));
                     "fence.delete".to_string()
                 }
+                "lock-all" | "unlock-all" => {
+                    check_opts(&opts, &[], &[])?;
+                    only_positional(tail, &format!("rustfence-cli fence {sub}"))?;
+                    args.insert("locked".into(), json!(sub == "lock-all"));
+                    "fence.lock_all".to_string()
+                }
                 "sort" => {
                     check_opts(&opts, &["by"], &["desc"])?;
                     args.insert("fence".into(), fence_ref(&one_fence()?));
@@ -390,6 +403,63 @@ fn build_action(rest: &[String]) -> Result<Action, String> {
                     "fence.sort".to_string()
                 }
                 other => return Err(format!("unknown fence command \"{other}\" ")),
+            }
+        }
+        "look" => {
+            let sub = opts
+                .pos
+                .first()
+                .ok_or_else(|| "usage: rustfence-cli look get|set ...".to_string())?;
+            let tail = &opts.pos[1..];
+            match sub.as_str() {
+                "get" => {
+                    check_opts(&opts, &[], &[])?;
+                    only_positional(tail, "rustfence-cli look get")?;
+                    "look.get".to_string()
+                }
+                "set" => {
+                    check_opts(
+                        &opts,
+                        &[
+                            "preset",
+                            "corner",
+                            "icon",
+                            "title-size",
+                            "label-size",
+                            "title-color",
+                            "border-color",
+                            "shadow-strength",
+                            "sheen-strength",
+                        ],
+                        &[],
+                    )?;
+                    only_positional(tail, "rustfence-cli look set [options]")?;
+                    if let Some(p) = opts.val("preset") {
+                        args.insert("preset".into(), json!(p));
+                    }
+                    for (opt, key) in [
+                        ("corner", "corner_radius"),
+                        ("icon", "icon_size"),
+                        ("title-size", "title_scale"),
+                        ("label-size", "label_scale"),
+                        ("shadow-strength", "shadow_strength"),
+                        ("sheen-strength", "sheen_strength"),
+                    ] {
+                        if let Some(n) = opts.num(opt)? {
+                            args.insert(key.into(), json!(n));
+                        }
+                    }
+                    for (opt, key) in [
+                        ("title-color", "title_color"),
+                        ("border-color", "border_color"),
+                    ] {
+                        if let Some(c) = opts.val(opt) {
+                            args.insert(key.into(), json!(c));
+                        }
+                    }
+                    "look.set".to_string()
+                }
+                other => return Err(format!("unknown look command \"{other}\" ")),
             }
         }
         "item" => {
@@ -447,8 +517,28 @@ fn build_action(rest: &[String]) -> Result<Action, String> {
     Ok(Action::Call(cmd, Value::Object(args)))
 }
 
-const VALUE_FLAGS: [&str; 12] = [
-    "title", "color", "opacity", "x", "y", "width", "height", "rect", "by", "to", "slot", "fence",
+const VALUE_FLAGS: [&str; 21] = [
+    "title",
+    "color",
+    "opacity",
+    "x",
+    "y",
+    "width",
+    "height",
+    "rect",
+    "by",
+    "to",
+    "slot",
+    "fence",
+    "preset",
+    "corner",
+    "icon",
+    "title-size",
+    "label-size",
+    "title-color",
+    "border-color",
+    "shadow-strength",
+    "sheen-strength",
 ];
 const FLAG_FLAGS: [&str; 5] = ["desc", "locked", "unlocked", "collapsed", "expanded"];
 
@@ -684,7 +774,7 @@ fn mcp_call(params: &Value, timeout: u32) -> Value {
 const MCP_PROTOCOL: &str = "2025-06-18";
 
 /// MCP tool name -> IPC command. One source for `tools/call` validation and dispatch.
-const TOOLS: [(&str, &str); 12] = [
+const TOOLS: [(&str, &str); 15] = [
     ("status", "status"),
     ("list_fences", "fences.list"),
     ("get_fence", "fence.get"),
@@ -692,6 +782,9 @@ const TOOLS: [(&str, &str); 12] = [
     ("update_fence", "fence.update"),
     ("delete_fence", "fence.delete"),
     ("sort_fence", "fence.sort"),
+    ("lock_fences", "fence.lock_all"),
+    ("get_look", "look.get"),
+    ("set_look", "look.set"),
     ("list_items", "item.list"),
     ("move_item", "item.move"),
     ("organize", "organize"),
@@ -866,6 +959,43 @@ fn tool_defs() -> Value {
                     "desc": {"type": "boolean"}
                 },
                 "required": ["fence"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lock_fences",
+            "description": "Lock or unlock every fence at once (locked fences cannot be moved or resized).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"locked": {"type": "boolean", "description": "true locks every fence, false unlocks every fence (default true)"}},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_look",
+            "description": "Read the shared appearance settings: corners, icon and text sizes, shadow and sheen strength, title and border colors, centering and labels.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        },
+        {
+            "name": "set_look",
+            "description": "Change the shared appearance settings. Start from a preset (default, soft, bold) and/or set single fields. Colors are #RRGGBB or auto.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {"type": "string", "enum": ["default", "soft", "bold"]},
+                    "corner_radius": {"type": "integer", "minimum": 0, "maximum": 28},
+                    "icon_size": {"type": "integer", "minimum": 24, "maximum": 96},
+                    "title_scale": {"type": "integer", "minimum": 70, "maximum": 160},
+                    "label_scale": {"type": "integer", "minimum": 70, "maximum": 160},
+                    "shadow": {"type": "boolean"},
+                    "shadow_strength": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "sheen": {"type": "boolean"},
+                    "sheen_strength": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "center_title": {"type": "boolean"},
+                    "show_labels": {"type": "boolean"},
+                    "title_color": {"type": "string", "description": "#RRGGBB or auto"},
+                    "border_color": {"type": "string", "description": "#RRGGBB or auto"}
+                },
                 "additionalProperties": false
             }
         },
@@ -1056,6 +1186,36 @@ mod tests {
         assert!(args["opacity"].is_null());
         let (_, args) = call(&["fence", "update", "3", "--locked"]);
         assert!(args.get("opacity").is_none());
+        let (cmd, args) = call(&["fence", "lock-all"]);
+        assert_eq!(cmd, "fence.lock_all");
+        assert_eq!(args["locked"], json!(true));
+        let (cmd, args) = call(&["fence", "unlock-all"]);
+        assert_eq!(cmd, "fence.lock_all");
+        assert_eq!(args["locked"], json!(false));
+        let (cmd, _) = call(&["look", "get"]);
+        assert_eq!(cmd, "look.get");
+        let (cmd, args) = call(&[
+            "look",
+            "set",
+            "--preset",
+            "soft",
+            "--corner",
+            "18",
+            "--title-color",
+            "#FFD166",
+            "--border-color",
+            "auto",
+            "--shadow-strength",
+            "70",
+        ]);
+        assert_eq!(cmd, "look.set");
+        assert_eq!(args["preset"], "soft");
+        assert_eq!(args["corner_radius"], json!(18));
+        assert_eq!(args["title_color"], "#FFD166");
+        assert_eq!(args["border_color"], "auto");
+        assert_eq!(args["shadow_strength"], json!(70));
+        assert!(act(&["look", "set", "--corner", "x"]).is_err());
+        assert!(act(&["fence", "lock-all", "extra"]).is_err());
     }
 
     #[test]

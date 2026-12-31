@@ -66,6 +66,13 @@ const ID_SHEEN: i32 = 127;
 const ID_CENTER_TITLE: i32 = 128;
 const ID_SHOW_LABELS: i32 = 129;
 const ID_RESET_LOOK: i32 = 130;
+const ID_SHADOW_STRENGTH: i32 = 131;
+const ID_SHEEN_STRENGTH: i32 = 132;
+const ID_TITLE_COLOR: i32 = 133;
+const ID_BORDER_COLOR: i32 = 134;
+const ID_PRESET_DEFAULT: i32 = 135;
+const ID_PRESET_SOFT: i32 = 136;
+const ID_PRESET_BOLD: i32 = 137;
 
 /// The colors offered in the color box: the model's palette plus the classic teal glass.
 fn color_choices() -> Vec<(&'static str, String)> {
@@ -126,6 +133,14 @@ const ICON_VALUES: [u8; 5] = [32, 40, 48, 56, 64];
 const TEXT_LABELS: [&str; 4] = ["Small", "Normal", "Large", "Extra large"];
 const TEXT_VALUES: [u8; 4] = [85, 100, 115, 130];
 
+/// Drop shadow strength choices in percent.
+const SHADOW_LABELS: [&str; 4] = ["Subtle", "Normal", "Strong", "Maximum"];
+const SHADOW_VALUES: [u8; 4] = [25, 52, 75, 100];
+
+/// Glass sheen strength choices in percent.
+const SHEEN_LABELS: [&str; 3] = ["Subtle", "Normal", "Strong"];
+const SHEEN_VALUES: [u8; 3] = [30, 60, 100];
+
 #[derive(Default, Clone)]
 struct UiState {
     fence: Option<u64>,
@@ -175,6 +190,10 @@ struct Snapshot {
     sheen: bool,
     center_title: bool,
     show_labels: bool,
+    shadow_strength: u8,
+    sheen_strength: u8,
+    title_color: String,
+    border_color: String,
 }
 
 fn register_class() {
@@ -276,7 +295,7 @@ pub fn open() {
     // whole window, so the bottom controls never end up off-screen.
     let s = (dpi as f32 / 96.0)
         .clamp(1.0, 4.0)
-        .min((center.h - 24).max(1) as f32 / 736.0)
+        .min((center.h - 24).max(1) as f32 / 816.0)
         .min((center.w - 24).max(1) as f32 / 860.0)
         .max(0.6);
     let px = |v: f32| (v * s).round() as i32;
@@ -284,7 +303,7 @@ pub fn open() {
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let ex_style = WS_EX_APPWINDOW;
     let client_w = px(860.0);
-    let client_h = px(736.0);
+    let client_h = px(816.0);
     // SAFETY: all handles created below belong to the window and are released with it.
     unsafe {
         let mut rc = RECT {
@@ -583,7 +602,7 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
     );
 
     // Middle: how all fences look.
-    c.group("Appearance", (px(12.0), px(406.0), px(836.0), px(152.0)));
+    c.group("Appearance", (px(12.0), px(406.0), px(836.0), px(232.0)));
     c.label("Panel opacity:", (px(26.0), px(433.0), px(86.0), px(20.0)));
     c.combobox(
         ID_OPACITY_COMBO,
@@ -659,33 +678,77 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
         "Reset appearance",
         (px(688.0), px(505.0), px(146.0), px(28.0)),
     );
+    c.label("Shadow:", (px(26.0), px(547.0), px(56.0), px(20.0)));
+    c.combobox(
+        ID_SHADOW_STRENGTH,
+        (px(84.0), px(543.0), px(96.0), px(160.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_SHADOW_STRENGTH) {
+        for label in SHADOW_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.label("Sheen:", (px(194.0), px(547.0), px(44.0), px(20.0)));
+    c.combobox(
+        ID_SHEEN_STRENGTH,
+        (px(240.0), px(543.0), px(96.0), px(160.0)),
+    );
+    if let Some(combo) = ctl(hwnd, ID_SHEEN_STRENGTH) {
+        for label in SHEEN_LABELS {
+            combo_add(combo, label);
+        }
+    }
+    c.label("Title color:", (px(350.0), px(547.0), px(68.0), px(20.0)));
+    c.edit(ID_TITLE_COLOR, (px(420.0), px(543.0), px(72.0), px(25.0)));
+    c.label("Border:", (px(506.0), px(547.0), px(44.0), px(20.0)));
+    c.edit(ID_BORDER_COLOR, (px(552.0), px(543.0), px(72.0), px(25.0)));
+    c.label(
+        "#RRGGBB, empty = auto",
+        (px(632.0), px(547.0), px(200.0), px(20.0)),
+    );
+    c.label("Presets:", (px(26.0), px(586.0), px(56.0), px(20.0)));
+    c.button(
+        ID_PRESET_DEFAULT,
+        "Default",
+        (px(86.0), px(581.0), px(84.0), px(28.0)),
+    );
+    c.button(
+        ID_PRESET_SOFT,
+        "Soft",
+        (px(176.0), px(581.0), px(84.0), px(28.0)),
+    );
+    c.button(
+        ID_PRESET_BOLD,
+        "Bold",
+        (px(266.0), px(581.0), px(84.0), px(28.0)),
+    );
 
     // Bottom: desktop options.
-    c.group("Desktop", (px(12.0), px(568.0), px(836.0), px(124.0)));
+    c.group("Desktop", (px(12.0), px(648.0), px(836.0), px(124.0)));
     c.checkbox(
         ID_HIDE_ICONS,
         "Hide the Windows desktop icons while RustFence runs",
-        (px(26.0), px(593.0), px(560.0), px(22.0)),
+        (px(26.0), px(673.0), px(560.0), px(22.0)),
     );
     c.checkbox(
         ID_DOUBLE_CLICK,
         "Double-click the empty desktop to show or hide the fences",
-        (px(26.0), px(617.0), px(560.0), px(22.0)),
+        (px(26.0), px(697.0), px(560.0), px(22.0)),
     );
     c.button(
         ID_AUTO_ORGANIZE,
         "Auto-organize all icons",
-        (px(26.0), px(642.0), px(166.0), px(28.0)),
+        (px(26.0), px(722.0), px(166.0), px(28.0)),
     );
     c.button(
         ID_OPEN_FOLDER,
         "Open settings folder",
-        (px(200.0), px(642.0), px(150.0), px(28.0)),
+        (px(200.0), px(722.0), px(150.0), px(28.0)),
     );
     c.button(
         ID_CLOSE,
         "Close",
-        (px(748.0), px(642.0), px(90.0), px(28.0)),
+        (px(748.0), px(722.0), px(90.0), px(28.0)),
     );
 
     c.label(
@@ -694,7 +757,7 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
             env!("CARGO_PKG_VERSION"),
             " — changes are saved automatically"
         ),
-        (px(14.0), px(706.0), px(500.0), px(18.0)),
+        (px(14.0), px(786.0), px(500.0), px(18.0)),
     );
 }
 
@@ -757,6 +820,10 @@ fn build_snapshot(app: &App, wanted: Option<u64>) -> Snapshot {
         sheen: look.sheen,
         center_title: look.center_title,
         show_labels: look.show_labels,
+        shadow_strength: look.shadow_strength,
+        sheen_strength: look.sheen_strength,
+        title_color: look.title_color.clone(),
+        border_color: look.border_color.clone(),
     }
 }
 
@@ -975,7 +1042,17 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
         let idx = opacity_index(snap.opacity);
         let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
     }
+    set_text(hwnd, ID_TITLE_COLOR, &snap.title_color);
+    set_text(hwnd, ID_BORDER_COLOR, &snap.border_color);
     for (id, idx) in [
+        (
+            ID_SHADOW_STRENGTH,
+            nearest_index(&SHADOW_VALUES, snap.shadow_strength),
+        ),
+        (
+            ID_SHEEN_STRENGTH,
+            nearest_index(&SHEEN_VALUES, snap.sheen_strength),
+        ),
         (
             ID_RADIUS_COMBO,
             nearest_index(&CORNER_VALUES, snap.corner_radius),
@@ -1304,6 +1381,82 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
                 true
             });
         }
+        ID_SHADOW_STRENGTH if code == CBN_SELCHANGE => {
+            let Some(v) =
+                combo_sel(hwnd, ID_SHADOW_STRENGTH).and_then(|i| SHADOW_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if l.shadow_strength == v {
+                    return false;
+                }
+                l.shadow_strength = v;
+                true
+            });
+        }
+        ID_SHEEN_STRENGTH if code == CBN_SELCHANGE => {
+            let Some(v) =
+                combo_sel(hwnd, ID_SHEEN_STRENGTH).and_then(|i| SHEEN_VALUES.get(i).copied())
+            else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if l.sheen_strength == v {
+                    return false;
+                }
+                l.sheen_strength = v;
+                true
+            });
+        }
+        ID_TITLE_COLOR | ID_BORDER_COLOR if code == EN_KILLFOCUS => {
+            let raw = text_of(hwnd, id);
+            let Some(text) = clean_color_text(&raw) else {
+                // Invalid text: show the stored value again.
+                refresh(hwnd);
+                return;
+            };
+            if text == raw {
+                return;
+            }
+            let ok = if id == ID_TITLE_COLOR {
+                update_look_value(hwnd, |l| {
+                    if l.title_color == text {
+                        return false;
+                    }
+                    l.title_color = text;
+                    true
+                })
+            } else {
+                update_look_value(hwnd, |l| {
+                    if l.border_color == text {
+                        return false;
+                    }
+                    l.border_color = text;
+                    true
+                })
+            };
+            if !ok {
+                refresh(hwnd);
+            }
+        }
+        ID_PRESET_DEFAULT | ID_PRESET_SOFT | ID_PRESET_BOLD if code == BN_CLICKED => {
+            let name = match id {
+                ID_PRESET_SOFT => "soft",
+                ID_PRESET_BOLD => "bold",
+                _ => "default",
+            };
+            let Some(preset) = model::Look::preset(name) else {
+                return;
+            };
+            update_look(hwnd, |l| {
+                if *l == preset {
+                    return false;
+                }
+                *l = preset;
+                true
+            });
+        }
         ID_RESET_LOOK if code == BN_CLICKED => {
             let effects = app::try_with_app(|app| {
                 let defaults = model::Look::default();
@@ -1362,15 +1515,39 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
 
 /// Change the shared look settings, save, repaint every fence and refresh the window.
 fn update_look(hwnd: HWND, f: impl FnOnce(&mut model::Look) -> bool) {
-    let effects = app::try_with_app(|app| {
-        if !f(&mut app.cfg.look) {
-            return Vec::new();
+    update_look_value(hwnd, f);
+}
+
+/// Like [`update_look`] but reports whether anything changed (false also when the state could
+/// not be borrowed).
+fn update_look_value(hwnd: HWND, f: impl FnOnce(&mut model::Look) -> bool) -> bool {
+    let changed = app::try_with_app(|app| {
+        if f(&mut app.cfg.look) {
+            vec![Effect::SaveConfig, Effect::RedrawAll]
+        } else {
+            Vec::new()
         }
-        vec![Effect::SaveConfig, Effect::RedrawAll]
-    })
-    .unwrap_or_default();
-    app::run_effects(effects);
-    refresh(hwnd);
+    });
+    match changed {
+        Some(effects) if !effects.is_empty() => {
+            app::run_effects(effects);
+            refresh(hwnd);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// An empty string (automatic) or a strict `#RRGGBB` hex color; anything else is rejected.
+fn clean_color_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        Some(String::new())
+    } else if model::parse_rgb_hex(t).is_some() {
+        Some(t.to_string())
+    } else {
+        None
+    }
 }
 
 /// Run `f` on the selected fence, then run its effects and refresh the window.

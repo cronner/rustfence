@@ -87,6 +87,12 @@ pub struct Metrics {
     pub show_labels: bool,
     /// Center the title in the title bar; false aligns it to the left.
     pub center_title: bool,
+    /// Drop shadow and glass sheen strength in percent (0..=100).
+    pub shadow_strength: u8,
+    pub sheen_strength: u8,
+    /// Custom title text and border colors (`0xRRGGBB`); `None` keeps the automatic colors.
+    pub title_color: Option<u32>,
+    pub border_color: Option<u32>,
 }
 
 impl Metrics {
@@ -124,6 +130,10 @@ impl Metrics {
             label_scale: 1.0,
             show_labels: true,
             center_title: true,
+            shadow_strength: 52,
+            sheen_strength: 100,
+            title_color: None,
+            border_color: None,
         }
     }
 
@@ -143,6 +153,10 @@ impl Metrics {
         m.label_scale = look.label_factor();
         m.show_labels = look.show_labels;
         m.center_title = look.center_title;
+        m.shadow_strength = look.shadow_pct();
+        m.sheen_strength = look.sheen_pct();
+        m.title_color = look.title_rgb();
+        m.border_color = look.border_rgb();
         // A wider icon needs a wider column; small icons keep the classic column width so
         // the label still has room.
         m.cell_w = (m.icon + r(44.0)).max(r(92.0));

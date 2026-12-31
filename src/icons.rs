@@ -8,21 +8,28 @@
 //! channel at all (they used to turn into black squares).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
     SHIL_EXTRALARGE, SHIL_JUMBO,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, PostMessageW,
+};
 use windows::core::PCWSTR;
 
 use crate::model::DesktopItem;
@@ -66,8 +73,8 @@ pub fn sync_cache(items: &[DesktopItem]) {
     CACHE.with(|c| *c.borrow_mut() = cache);
 }
 
-/// Cached icon for a shell path at `size` pixels square. Failed lookups are not cached, so a
-/// transient shell miss is retried on the next paint.
+/// Cached icon for a shell path at `size` pixels square, loading it when it is not in memory
+/// yet. Failed lookups are not cached, so a transient shell miss is retried later.
 pub fn icon(key: &str, size: i32) -> Option<Rc<IconImage>> {
     if size <= 0 {
         return None;
@@ -80,10 +87,7 @@ pub fn icon(key: &str, size: i32) -> Option<Rc<IconImage>> {
         {
             return Some(found.clone());
         }
-        // SAFETY: `load_shell_icon` only creates and releases shell/GDI objects owned here.
-        let loaded = unsafe { load_shell_icon(key) }
-            .and_then(|raw| IconImage::from_raw(&raw, size))
-            .map(Rc::new);
+        let loaded = load_shared(key, size).map(Rc::new);
         if let Some(img) = &loaded {
             cache
                 .borrow_mut()
@@ -92,6 +96,263 @@ pub fn icon(key: &str, size: i32) -> Option<Rc<IconImage>> {
                 .insert(size, img.clone());
         }
         loaded
+    })
+}
+
+/// Cached icon without loading anything: `None` until the icon is in memory.
+pub fn peek(key: &str, size: i32) -> Option<Rc<IconImage>> {
+    if size <= 0 {
+        return None;
+    }
+    CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(key)
+            .and_then(|by_size| by_size.get(&size))
+            .cloned()
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared disk cache and background loading
+
+/// Directory for the on-disk icon cache; `None` keeps icons in memory only.
+static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// `(hwnd, message)` told when the background loader has a batch of icons ready.
+static NOTIFY: Mutex<Option<(isize, u32)>> = Mutex::new(None);
+/// Keys waiting for the background loader.
+static PENDING: Mutex<VecDeque<(String, i32)>> = Mutex::new(VecDeque::new());
+/// True while a loader thread runs.
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// Icons loaded by the loader thread, waiting for the UI thread.
+static READY: Mutex<Vec<(String, i32, IconImage)>> = Mutex::new(Vec::new());
+/// Number of disk cache writes, used to trigger a rare size check.
+static WRITES: AtomicUsize = AtomicUsize::new(0);
+
+/// Use `dir` for the on-disk icon cache, so icons survive between runs.
+pub fn set_cache_dir(dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    *CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// Post `msg` to `hwnd` when the background loader has icons ready to collect.
+pub fn set_notify(hwnd: isize, msg: u32) {
+    *NOTIFY.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd, msg));
+}
+
+/// Move icons loaded by the background thread into the memory cache; returns how many.
+pub fn take_ready() -> usize {
+    let batch: Vec<(String, i32, IconImage)> = {
+        let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *ready)
+    };
+    let n = batch.len();
+    if n > 0 {
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for (key, size, img) in batch {
+                cache.entry(key).or_default().insert(size, Rc::new(img));
+            }
+        });
+    }
+    n
+}
+
+/// Queue icons for the background loader. Cheap to call repeatedly: keys already queued are
+/// skipped, so duplicates collapse.
+pub fn prefetch(keys: &[(String, i32)]) {
+    if keys.is_empty() {
+        return;
+    }
+    {
+        let mut q = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for k in keys {
+            if k.1 > 0 && !q.contains(k) {
+                q.push_back(k.clone());
+            }
+        }
+    }
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("rf-icons".to_string())
+        .spawn(worker);
+}
+
+fn post_notify() {
+    let notify = *NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((hwnd, msg)) = notify
+        && hwnd != 0
+    {
+        // SAFETY: posting a message to a window handle owned by this process.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Background loader: read or extract icons one by one, batch them for the UI thread and post
+/// a message when a batch is ready.
+fn worker() {
+    // SAFETY: initialises COM for this worker thread; released again on return.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut since_notify = 0usize;
+    loop {
+        let next = PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        match next {
+            Some((key, size)) => {
+                if let Some(img) = load_shared(&key, size) {
+                    READY
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((key, size, img));
+                    since_notify += 1;
+                    let drained = PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                    if since_notify >= 8 || drained {
+                        since_notify = 0;
+                        post_notify();
+                    }
+                }
+            }
+            None => {
+                BUSY.store(false, Ordering::SeqCst);
+                if PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    break;
+                }
+                if BUSY.swap(true, Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+    if com.is_ok() {
+        // SAFETY: balances the successful CoInitializeEx above.
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    let drained = PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if drained {
+        post_notify();
+    }
+}
+
+/// Load an icon at `size` for `key`: from the disk cache when possible, otherwise from the
+/// shell and then stored on disk. Safe to call from the loader thread.
+fn load_shared(key: &str, size: i32) -> Option<IconImage> {
+    if size <= 0 {
+        return None;
+    }
+    let path = cache_file(key, size);
+    if let Some(p) = &path
+        && let Some(img) = read_icon_file(p, size)
+    {
+        return Some(img);
+    }
+    // SAFETY: `load_shell_icon` only creates and releases shell/GDI objects owned here.
+    let img = unsafe { load_shell_icon(key) }.and_then(|raw| IconImage::from_raw(&raw, size))?;
+    if let Some(p) = &path {
+        write_icon_file(p, &img);
+    }
+    Some(img)
+}
+
+/// Disk cache path for one icon: a hash of the path, the file's time and size, and the icon
+/// size, so a changed file or another icon size gets its own entry.
+fn cache_file(key: &str, size: i32) -> Option<PathBuf> {
+    let dir = CACHE_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let meta = std::fs::metadata(key).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let flen = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(b"rustfence-icon-v1\0");
+    feed(key.to_lowercase().as_bytes());
+    feed(&mtime.to_le_bytes());
+    feed(&flen.to_le_bytes());
+    feed(&size.to_le_bytes());
+    Some(dir.join(format!("{h:016x}_{size}.rfi")))
+}
+
+const ICON_MAGIC: &[u8; 4] = b"RFIC";
+const ICON_VERSION: u32 = 1;
+
+fn write_icon_file(path: &Path, img: &IconImage) {
+    let mut buf = Vec::with_capacity(24 + img.px.len() + img.shadow.len());
+    buf.extend_from_slice(ICON_MAGIC);
+    buf.extend_from_slice(&ICON_VERSION.to_le_bytes());
+    buf.extend_from_slice(&img.size.to_le_bytes());
+    buf.extend_from_slice(&img.pad.to_le_bytes());
+    buf.extend_from_slice(&(img.px.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(img.shadow.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&img.px);
+    buf.extend_from_slice(&img.shadow);
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    // Every few hundred writes, clear the cache when it has grown past its cap.
+    if WRITES.fetch_add(1, Ordering::Relaxed) % 256 == 255
+        && let Some(dir) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+        && entries.take(6001).count() > 6000
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for e in entries.flatten() {
+            if e.path().extension().is_some_and(|x| x == "rfi") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+fn read_icon_file(path: &Path, size: i32) -> Option<IconImage> {
+    let buf = std::fs::read(path).ok()?;
+    if buf.len() < 24 || &buf[..4] != ICON_MAGIC {
+        return None;
+    }
+    let word =
+        |o: usize| -> Option<u32> { Some(u32::from_le_bytes(buf.get(o..o + 4)?.try_into().ok()?)) };
+    let version = word(4)?;
+    let w = word(8)? as i32;
+    let pad = word(12)? as i32;
+    let px_len = word(16)? as usize;
+    let sh_len = word(20)? as usize;
+    if version != ICON_VERSION || w != size || pad < 0 {
+        return None;
+    }
+    let px_ok = (size as usize).checked_mul(size as usize)?.checked_mul(4)? == px_len;
+    let dim = (size as usize).checked_add((pad as usize).checked_mul(2)?)?;
+    if !px_ok || dim.checked_mul(dim)? != sh_len || buf.len() != 24 + px_len + sh_len {
+        return None;
+    }
+    let px = buf[24..24 + px_len].to_vec();
+    let shadow = buf[24 + px_len..].to_vec();
+    Some(IconImage {
+        size,
+        px,
+        shadow,
+        pad,
     })
 }
 
@@ -672,6 +933,38 @@ pub fn probe_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_file_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!("rf-icontest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = IconImage {
+            size: 8,
+            px: (0..8 * 8 * 4).map(|i| (i % 251) as u8).collect(),
+            shadow: (0..12 * 12).map(|i| (i % 200) as u8).collect(),
+            pad: 2,
+        };
+        let path = dir.join("one.rfi");
+        write_icon_file(&path, &img);
+        let back = read_icon_file(&path, 8).expect("cached icon");
+        assert_eq!(back.size, img.size);
+        assert_eq!(back.pad, img.pad);
+        assert_eq!(back.px, img.px);
+        assert_eq!(back.shadow, img.shadow);
+        // Another size, truncated data or a bad magic is rejected.
+        assert!(read_icon_file(&path, 9).is_none());
+        let raw = std::fs::read(&path).unwrap();
+        let short = dir.join("short.rfi");
+        std::fs::write(&short, &raw[..raw.len() - 3]).unwrap();
+        assert!(read_icon_file(&short, 8).is_none());
+        let bad = dir.join("bad.rfi");
+        let mut junk = raw.clone();
+        junk[0] = b'X';
+        std::fs::write(&bad, &junk).unwrap();
+        assert!(read_icon_file(&bad, 8).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sync_cache_drops_changed_and_removed_items() {

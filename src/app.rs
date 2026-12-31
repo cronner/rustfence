@@ -26,15 +26,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXDOUBLECLK,
     SM_CYDOUBLECLK, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+    SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -55,8 +55,16 @@ pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_HOOK_TOGGLE: u32 = WM_APP + 2;
 pub const WM_PING: u32 = WM_APP + 3;
 pub const WM_SETTINGS: u32 = WM_APP + 4;
+pub const WM_ICONS_READY: u32 = WM_APP + 5;
 pub const TIMER_POLL: usize = 1;
 pub const POLL_MS: u32 = 2000;
+/// Timer for the collapse/unfold height animation.
+pub const TIMER_ANIM: usize = 2;
+/// Timer for the quick-hide fade animation.
+pub const TIMER_FADE: usize = 3;
+const ANIM_TICK_MS: u32 = 15;
+const COLLAPSE_MS: u64 = 150;
+const FADE_MS: u64 = 120;
 /// Hotkey id for Ctrl+Alt+Space (show or hide the fences).
 pub const HOTKEY_PEEK: i32 = 1;
 /// Pseudo fence id used while dragging a free desktop icon.
@@ -230,6 +238,10 @@ pub struct App {
     menu_ctx: MenuCtx,
     tray_added: bool,
     exiting: bool,
+    /// Running collapse/unfold animations per fence: `(from_h, to_h, start_ms)`.
+    collapse_anims: HashMap<u64, (i32, i32, u64)>,
+    /// Running quick-hide fade: `(from_alpha, to_alpha, start_ms, hide_when_done)`.
+    peek_fade: Option<(f32, f32, u64, bool)>,
 }
 
 impl App {
@@ -274,6 +286,8 @@ impl App {
             menu_ctx: MenuCtx::default(),
             tray_added: false,
             exiting: false,
+            collapse_anims: HashMap::new(),
+            peek_fade: None,
         }
     }
 
@@ -383,6 +397,11 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
     let accent = model::color_rgb(&fence.color);
     let alpha = app.cfg.fence_opacity(&fence);
     let sheen = app.cfg.look.sheen;
+    let anim_height = app.collapse_anims.get(&id).map(|&(from, to, start)| {
+        let t = ((now_ms().saturating_sub(start)) as f32 / COLLAPSE_MS as f32).clamp(0.0, 1.0);
+        (from as f32 + (to - from) as f32 * ease_out(t)).round() as i32
+    });
+    let fade = fade_byte(app);
     Some((
         view.hwnd,
         FencePaint {
@@ -397,6 +416,8 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
             accent,
             alpha,
             sheen,
+            anim_height,
+            fade,
         },
     ))
 }
@@ -496,6 +517,7 @@ fn free_jobs(app: &App) -> Vec<(HWND, FreeIconPaint, String, i32, i32)> {
                     m,
                     hover: view.hover,
                     selected: view.selected,
+                    fade: fade_byte(app),
                 },
                 key.clone(),
                 x,
@@ -706,6 +728,24 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp.0 == TIMER_POLL => {
             run_effects(vec![Effect::Poll]);
+            schedule_icon_prefetch();
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ANIM => {
+            let effects = try_with_app(tick_anim).unwrap_or_default();
+            run_effects(effects);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_FADE => {
+            let effects = try_with_app(tick_fade).unwrap_or_default();
+            run_effects(effects);
+            LRESULT(0)
+        }
+        WM_ICONS_READY => {
+            // Icons loaded by the background thread arrived: show them and queue what is left.
+            if icons::take_ready() > 0 {
+                run_effects(vec![Effect::RedrawAll]);
+            }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),
@@ -1293,13 +1333,35 @@ fn raise_fence(app: &mut App, id: u64) {
 }
 
 fn toggle_collapse(app: &mut App, fidx: usize) {
+    // Start the height animation from what is on screen now (a running animation's target or
+    // the fence's normal height) to the new target height.
+    let from_h = {
+        let f = &app.cfg.fences[fidx];
+        match app.collapse_anims.get(&f.id) {
+            Some(&(_, to, _)) => to,
+            None => fence_metrics(&app.cfg, f).panel_height(f),
+        }
+    };
     let f = &mut app.cfg.fences[fidx];
     f.collapsed = !f.collapsed;
     let id = f.id;
+    let to_h = {
+        let f = &app.cfg.fences[fidx];
+        fence_metrics(&app.cfg, f).panel_height(f)
+    };
     if let Some(v) = app.views.get_mut(&id) {
         v.scroll = 0;
         v.hover = Hot::None;
         v.selected = None;
+    }
+    if to_h != from_h {
+        app.collapse_anims.insert(id, (from_h, to_h, now_ms()));
+        // SAFETY: starts a timer on our own host window.
+        unsafe {
+            let _ = SetTimer(Some(app.top), TIMER_ANIM, ANIM_TICK_MS, None);
+        }
+    } else {
+        app.collapse_anims.remove(&id);
     }
 }
 
@@ -1572,6 +1634,33 @@ fn restore_icons_if_hidden(app: &mut App) {
     app.icons_hidden = false;
 }
 
+fn now_ms() -> u64 {
+    // SAFETY: reads the monotonic system tick counter.
+    unsafe { GetTickCount64() }
+}
+
+/// Ease-out curve for short animations: fast start, soft landing.
+fn ease_out(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Fade opacity 0..=1 for the fence and free-icon windows right now.
+fn peek_alpha(app: &App) -> f32 {
+    if let Some((from, to, start, _)) = app.peek_fade {
+        let t = (now_ms().saturating_sub(start) as f32 / FADE_MS as f32).clamp(0.0, 1.0);
+        from + (to - from) * ease_out(t)
+    } else if app.peek {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+fn fade_byte(app: &App) -> u8 {
+    (peek_alpha(app) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
     let mut effects = Vec::new();
     if app.peek == on {
@@ -1580,6 +1669,7 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
     if !matches!(app.drag, Drag::None) {
         finish_drag(app, &mut effects);
     }
+    let from = peek_alpha(app);
     app.peek = on;
     // The windows are shown or hidden by an effect after the state borrow is released, so
     // messages Windows delivers synchronously from ShowWindow cannot re-enter borrowed state.
@@ -1590,10 +1680,80 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
         .chain(app.free.values().map(|v| v.hwnd))
         .filter(|h| !h.0.is_null())
         .collect();
-    effects.push(Effect::ShowFences { handles, show: !on });
-    sync_icons_visibility(app);
-    if !on {
+    if on {
+        // Fade out; the windows are hidden when the fade has finished.
+        app.peek_fade = Some((from, 0.0, now_ms(), true));
         effects.push(Effect::RedrawAll);
+    } else {
+        // Show the windows first, then fade them in from the current opacity.
+        effects.push(Effect::ShowFences {
+            handles,
+            show: true,
+        });
+        app.peek_fade = Some((from, 1.0, now_ms(), false));
+        effects.push(Effect::RedrawAll);
+    }
+    // SAFETY: starts a timer on our own host window.
+    unsafe {
+        let _ = SetTimer(Some(app.top), TIMER_FADE, ANIM_TICK_MS, None);
+    }
+    sync_icons_visibility(app);
+    effects
+}
+
+/// Advance the quick-hide fade; returns the effects for this frame (or the final hide).
+fn tick_fade(app: &mut App) -> Vec<Effect> {
+    let Some((_, _, start, hide)) = app.peek_fade else {
+        // SAFETY: stops a timer this process started on its own window.
+        unsafe {
+            let _ = KillTimer(Some(app.top), TIMER_FADE);
+        }
+        return Vec::new();
+    };
+    if now_ms().saturating_sub(start) >= FADE_MS {
+        app.peek_fade = None;
+        // SAFETY: stops a timer this process started on its own window.
+        unsafe {
+            let _ = KillTimer(Some(app.top), TIMER_FADE);
+        }
+        if hide {
+            let handles: Vec<HWND> = app
+                .views
+                .values()
+                .map(|v| v.hwnd)
+                .chain(app.free.values().map(|v| v.hwnd))
+                .filter(|h| !h.0.is_null())
+                .collect();
+            return vec![Effect::ShowFences {
+                handles,
+                show: false,
+            }];
+        }
+        return vec![Effect::RedrawAll];
+    }
+    vec![Effect::RedrawAll]
+}
+
+/// Advance the collapse/unfold animations; repaints every fence that is animating.
+fn tick_anim(app: &mut App) -> Vec<Effect> {
+    let now = now_ms();
+    let mut effects = Vec::new();
+    let ids: Vec<u64> = app.collapse_anims.keys().copied().collect();
+    for id in ids {
+        let done = app
+            .collapse_anims
+            .get(&id)
+            .is_none_or(|&(_, _, start)| now.saturating_sub(start) >= COLLAPSE_MS);
+        if done {
+            app.collapse_anims.remove(&id);
+        }
+        effects.push(Effect::Redraw(id));
+    }
+    if app.collapse_anims.is_empty() {
+        // SAFETY: stops a timer this process started on its own window.
+        unsafe {
+            let _ = KillTimer(Some(app.top), TIMER_ANIM);
+        }
     }
     effects
 }
@@ -1699,8 +1859,10 @@ fn teardown(app: &mut App) {
         // SAFETY: removes a hook this process installed.
         let _ = unsafe { UnhookWindowsHookEx(hook) };
     }
-    // SAFETY: stops a timer this process started on its own window.
+    // SAFETY: stops the timers this process started on its own window.
     let _ = unsafe { KillTimer(Some(app.top), TIMER_POLL) };
+    let _ = unsafe { KillTimer(Some(app.top), TIMER_ANIM) };
+    let _ = unsafe { KillTimer(Some(app.top), TIMER_FADE) };
 }
 
 fn do_exit() {
@@ -1756,6 +1918,34 @@ pub fn start(app: App) {
         update_mouse_hook(app);
     });
     run_effects(vec![Effect::SyncWindows]);
+    schedule_icon_prefetch();
+}
+
+/// Queue every icon that is not in memory yet for the background loader, so fences never wait
+/// for the shell to extract icons. Icons appear on the next repaint as they arrive.
+fn schedule_icon_prefetch() {
+    let keys = try_with_app(|app| {
+        let area = default_area(app);
+        let area_icon = area_metrics(&app.cfg, &area).icon;
+        let mut seen: HashMap<(String, i32), ()> = HashMap::new();
+        for f in &app.cfg.fences {
+            let size = fence_metrics(&app.cfg, f).icon;
+            for key in &f.items {
+                if icons::peek(key, size).is_none() {
+                    seen.insert((key.clone(), size), ());
+                }
+            }
+        }
+        for key in &app.cfg.desktop_icons {
+            if icons::peek(key, area_icon).is_none() {
+                seen.insert((key.clone(), area_icon), ());
+            }
+        }
+        seen.into_keys().collect::<Vec<_>>()
+    });
+    if let Some(keys) = keys {
+        icons::prefetch(&keys);
+    }
 }
 
 /// Record whether the tray icon was actually added.
@@ -1825,6 +2015,7 @@ pub(crate) fn run_effects(effects: Vec<Effect>) {
                     }
                 }
                 redraw_free_icons();
+                schedule_icon_prefetch();
             }
             Effect::RedrawFree => redraw_free_icons(),
             Effect::SyncWindows => do_sync_windows(&mut queue),
@@ -2114,6 +2305,7 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
         paint::forget_fence(hwnd);
         with_app(|app| {
             app.views.remove(&id);
+            app.collapse_anims.remove(&id);
             app.z_order.retain(|x| *x != id);
         });
     }

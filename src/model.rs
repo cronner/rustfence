@@ -39,6 +39,15 @@ pub fn parse_hex_color(key: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
+/// Parse a strict `#RRGGBB` color (exactly six hex digits).
+pub fn parse_rgb_hex(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
 pub fn color_rgb(key: &str) -> u32 {
     if let Some(v) = parse_hex_color(key) {
         return v & 0x00FF_FFFF;
@@ -265,6 +274,26 @@ pub struct Look {
     /// Show the icon labels under the icons.
     #[serde(default = "yes")]
     pub show_labels: bool,
+    /// Title text color as `#RRGGBB`; empty follows the automatic ink for the panel.
+    #[serde(default)]
+    pub title_color: String,
+    /// Border color as `#RRGGBB`; empty uses the default glass hairline.
+    #[serde(default)]
+    pub border_color: String,
+    /// Drop shadow strength in percent (0..=100); the default is 52.
+    #[serde(default = "default_shadow_strength")]
+    pub shadow_strength: u8,
+    /// Glass sheen strength in percent (0..=100); the default is 100.
+    #[serde(default = "default_sheen_strength")]
+    pub sheen_strength: u8,
+}
+
+fn default_shadow_strength() -> u8 {
+    52
+}
+
+fn default_sheen_strength() -> u8 {
+    100
 }
 
 impl Default for Look {
@@ -278,11 +307,58 @@ impl Default for Look {
             label_scale: 100,
             center_title: true,
             show_labels: true,
+            title_color: String::new(),
+            border_color: String::new(),
+            shadow_strength: default_shadow_strength(),
+            sheen_strength: default_sheen_strength(),
         }
     }
 }
 
 impl Look {
+    /// Strict `#RRGGBB` title color; `None` keeps the automatic ink.
+    pub fn title_rgb(&self) -> Option<u32> {
+        parse_rgb_hex(&self.title_color)
+    }
+
+    /// Strict `#RRGGBB` border color; `None` keeps the default glass hairline.
+    pub fn border_rgb(&self) -> Option<u32> {
+        parse_rgb_hex(&self.border_color)
+    }
+
+    /// Drop shadow strength clamped to 0..=100 percent.
+    pub fn shadow_pct(&self) -> u8 {
+        self.shadow_strength.min(100)
+    }
+
+    /// Glass sheen strength clamped to 0..=100 percent.
+    pub fn sheen_pct(&self) -> u8 {
+        self.sheen_strength.min(100)
+    }
+
+    /// A named look preset: "default", "soft" or "bold".
+    pub fn preset(name: &str) -> Option<Look> {
+        match name {
+            "default" => Some(Look::default()),
+            "soft" => Some(Look {
+                corner_radius: 20,
+                shadow_strength: 36,
+                sheen_strength: 80,
+                ..Look::default()
+            }),
+            "bold" => Some(Look {
+                corner_radius: 6,
+                icon_size: 64,
+                title_scale: 115,
+                label_scale: 110,
+                center_title: false,
+                shadow_strength: 80,
+                sheen_strength: 70,
+                ..Look::default()
+            }),
+            _ => None,
+        }
+    }
     /// Corner radius clamped to 0..=28 logical pixels.
     pub fn radius(&self) -> u8 {
         self.corner_radius.min(28)
@@ -1477,15 +1553,34 @@ mod tests {
             label_scale: 10,
             center_title: false,
             show_labels: false,
+            shadow_strength: 200,
+            sheen_strength: 255,
+            ..Look::default()
         };
         assert_eq!(wild.radius(), 28);
         assert_eq!(wild.icon_px(), 24);
         assert_eq!(wild.title_factor(), 1.6);
         assert_eq!(wild.label_factor(), 0.7);
+        assert_eq!(wild.shadow_pct(), 100);
+        assert_eq!(wild.sheen_pct(), 100);
         let big_icon = Look {
             icon_size: 150,
             ..Look::default()
         };
         assert_eq!(big_icon.icon_px(), 96);
+        // Presets and strict color parsing.
+        assert!(Look::preset("soft").is_some_and(|l| l.corner_radius == 20));
+        assert!(Look::preset("bold").is_some_and(|l| l.icon_size == 64 && !l.center_title));
+        assert!(Look::preset("nope").is_none());
+        let custom = Look {
+            title_color: "#FFD166".to_string(),
+            border_color: "#12zz34".to_string(),
+            ..Look::default()
+        };
+        assert_eq!(custom.title_rgb(), Some(0xFFD166));
+        assert_eq!(custom.border_rgb(), None);
+        assert_eq!(parse_rgb_hex("#AABBCC"), Some(0xAABBCC));
+        assert_eq!(parse_rgb_hex("#AABBCCDD"), None);
+        assert_eq!(parse_rgb_hex("AABBCC"), None);
     }
 }
