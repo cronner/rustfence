@@ -54,8 +54,8 @@ uden installation.
 - Lås, klap sammen eller ekspander en ramme. Lås/oplås også alle rammer på én gang fra
   højreklik-mapperne og indstillingsvinduet.
 - Ikoner indlæses i baggrunden og gemmes i en lokal ikon-cache, så store rammer vises med det
-  samme. Rulning genbruger det gemte indhold og tegner kun de nye rækker. Klap sammen, udfold
-  og quick-hide har en kort animation.
+  samme. Rulning genbruger baggrunden fra cachen og tegner kun titel, celler og rullepind på
+  ny. Klap sammen, udfold og quick-hide har en kort animation.
 - Sorter efter navn, dato, type eller størrelse.
 - Indstillingsvindue: klik på bakkeikonet eller vælg «Settings…» i en menu.
 - `Ctrl+Alt+Space` (eller dobbeltklik på det tomme skrivebord) viser eller skjuler rammerne.
