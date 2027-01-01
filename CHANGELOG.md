@@ -4,6 +4,21 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2027.1.0] - 2027-01-01
+
+### Rettet
+
+- Musen hænger eller hakker ikke længere under opstart. Dobbeltklik-hooket kører nu i sin egen
+  tråd, så tegning ikke kan forsinke musen. Ikoner, der bliver klar i baggrunden, samles til én
+  genmaling pr. 100 ms, og kun de berørte rammer og frie ikoner tegnes om. Første maling sker
+  fra beskedløkken.
+
+### Tilføjet
+
+- Automatisk release-workflow (`.github/workflows/release.yml`): når en versionstag pushes,
+  køres fmt, clippy og tests, binærer, installer og zip bygges, og filerne lægges på
+  GitHub-releasen.
+
 ## [2026.12.7] - 2026-12-31
 
 ### Tilføjet

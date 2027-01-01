@@ -140,14 +140,15 @@ pub fn set_notify(hwnd: isize, msg: u32) {
     *NOTIFY.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd, msg));
 }
 
-/// Move icons loaded by the background thread into the memory cache; returns how many.
-pub fn take_ready() -> usize {
+/// Move icons loaded by the background thread into the memory cache; returns the `(key, size)`
+/// pairs that became available.
+pub fn take_ready() -> Vec<(String, i32)> {
     let batch: Vec<(String, i32, IconImage)> = {
         let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *ready)
     };
-    let n = batch.len();
-    if n > 0 {
+    let keys: Vec<(String, i32)> = batch.iter().map(|(k, s, _)| (k.clone(), *s)).collect();
+    if !batch.is_empty() {
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             for (key, size, img) in batch {
@@ -155,7 +156,12 @@ pub fn take_ready() -> usize {
             }
         });
     }
-    n
+    keys
+}
+
+/// True while the background loader has finished icons waiting to be collected.
+pub fn has_ready() -> bool {
+    !READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Queue icons for the background loader. Cheap to call repeatedly: keys already queued are

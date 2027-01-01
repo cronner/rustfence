@@ -6,13 +6,16 @@
 //! [`Effect`] and run after the borrow is released by [`run_effects`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT};
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
@@ -21,17 +24,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, HC_ACTION, HCURSOR, HHOOK, HMENU,
-    HWND_BOTTOM, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, KillTimer, LWA_ALPHA,
-    LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXDOUBLECLK,
-    SM_CYDOUBLECLK, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetMessageW, GetSystemMetrics, HC_ACTION, HCURSOR,
+    HMENU, HWND_BOTTOM, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, KillTimer,
+    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SW_HIDE,
+    SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
@@ -56,13 +60,18 @@ pub const WM_HOOK_TOGGLE: u32 = WM_APP + 2;
 pub const WM_PING: u32 = WM_APP + 3;
 pub const WM_SETTINGS: u32 = WM_APP + 4;
 pub const WM_ICONS_READY: u32 = WM_APP + 5;
+/// First window sync and paint, queued so the message loop is already running.
+pub const WM_START: u32 = WM_APP + 6;
 pub const TIMER_POLL: usize = 1;
 pub const POLL_MS: u32 = 2000;
 /// Timer for the collapse/unfold height animation.
 pub const TIMER_ANIM: usize = 2;
 /// Timer for the quick-hide fade animation.
 pub const TIMER_FADE: usize = 3;
+/// One-shot timer that coalesces icon-ready repaints.
+pub const TIMER_ICONS: usize = 4;
 const ANIM_TICK_MS: u32 = 15;
+const ICON_REDRAW_MS: u32 = 100;
 const COLLAPSE_MS: u64 = 150;
 const FADE_MS: u64 = 120;
 /// Hotkey id for Ctrl+Alt+Space (show or hide the fences).
@@ -226,7 +235,9 @@ pub struct App {
     ghost_cursor: (i32, i32),
     /// Snap-guide windows: [vertical, horizontal]. Created lazily while dragging.
     guides: [Option<HWND>; 2],
-    hook: Option<HHOOK>,
+    hook: Option<MouseHook>,
+    /// True while the one-shot icon repaint timer is armed.
+    icons_scheduled: bool,
     cursors: Cursors,
     pub(crate) config_path: PathBuf,
     pub(crate) config_dir: PathBuf,
@@ -276,6 +287,7 @@ impl App {
             ghost_cursor: (0, 0),
             guides: [None, None],
             hook: None,
+            icons_scheduled: false,
             cursors: Cursors::load(),
             config_path,
             config_dir,
@@ -685,6 +697,9 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_HOOK_TOGGLE => {
             with_effects(|app| {
+                if app.exiting {
+                    return Vec::new();
+                }
                 let want = !app.peek;
                 apply_peek(app, want)
             });
@@ -741,10 +756,45 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             run_effects(effects);
             LRESULT(0)
         }
+        WM_START => {
+            run_effects(vec![Effect::SyncWindows]);
+            schedule_icon_prefetch();
+            LRESULT(0)
+        }
         WM_ICONS_READY => {
-            // Icons loaded by the background thread arrived: show them and queue what is left.
-            if icons::take_ready() > 0 {
-                run_effects(vec![Effect::RedrawAll]);
+            // Icons loaded by the background thread arrive in batches. Paint once every
+            // 100 ms instead of repainting all fences for each batch.
+            let top = try_with_app(|app| {
+                if app.icons_scheduled || !icons::has_ready() {
+                    return None;
+                }
+                app.icons_scheduled = true;
+                Some(app.top)
+            })
+            .flatten();
+            if let Some(top) = top {
+                // SAFETY: starts a one-shot timer on this process's own host window.
+                let id = unsafe { SetTimer(Some(top), TIMER_ICONS, ICON_REDRAW_MS, None) };
+                if id == 0 {
+                    // No timer: paint right away instead of leaving the icons hidden.
+                    if try_with_app(|app| app.icons_scheduled = false).is_some() {
+                        paint_ready_icons();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ICONS => {
+            let armed = try_with_app(|app| {
+                app.icons_scheduled = false;
+                // SAFETY: stops the one-shot timer this process started on its own window.
+                unsafe {
+                    let _ = KillTimer(Some(app.top), TIMER_ICONS);
+                }
+                true
+            });
+            if armed.is_some() {
+                paint_ready_icons();
             }
             LRESULT(0)
         }
@@ -1590,6 +1640,7 @@ pub(crate) fn sync_icons_visibility(app: &mut App) {
     // Quick-hide only hides the fences. Explorer's icons stay hidden as long as the user wants
     // them hidden, so the desktop is either fences or nothing.
     let want_hidden = app.hides_explorer_icons();
+    HOOK_EXPLORER_ICONS_HIDDEN.store(want_hidden, Ordering::Relaxed);
     let list = app.layer.list_window();
     if list.0.is_null() {
         // No Explorer icon list: we never hide icons, and the overlay must not take clicks.
@@ -1758,27 +1809,83 @@ fn tick_anim(app: &mut App) -> Vec<Effect> {
     effects
 }
 
+/// The low-level mouse hook runs on a thread of its own with its own message loop, so a busy
+/// UI thread (startup painting, icon loading) can never stall mouse input; the hook procedure
+/// only reads shared state and posts a message to the host window.
+struct MouseHook {
+    thread_id: u32,
+    join: std::thread::JoinHandle<()>,
+}
+
+/// Host window that receives `WM_HOOK_TOGGLE`.
+static HOOK_TARGET: AtomicIsize = AtomicIsize::new(0);
+/// True while Explorer's desktop icons are hidden.
+static HOOK_EXPLORER_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn update_mouse_hook(app: &mut App) {
     // The hook is only for the double-click toggle; quick-hide from the hotkey, tray or CLI
     // must keep working when the user has turned double-click off.
-    let want = app.cfg.double_click_peek;
-    match (want, app.hook) {
-        (true, None) => {
-            // SAFETY: installs a low-level mouse hook whose callback only reads state and posts
-            // a message; the hook is removed again on exit.
-            if let Ok(hook) =
-                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) }
-            {
-                app.hook = Some(hook);
-            }
+    HOOK_TARGET.store(app.top.0 as isize, Ordering::Relaxed);
+    if app.cfg.double_click_peek {
+        if app.hook.is_none() {
+            app.hook = start_mouse_hook();
         }
-        (false, Some(hook)) => {
-            // SAFETY: removes a hook this process installed.
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
-            app.hook = None;
-        }
-        _ => {}
+    } else if let Some(hook) = app.hook.take() {
+        stop_mouse_hook(hook);
     }
+}
+
+/// Install the low-level mouse hook on a dedicated thread and start its message loop.
+fn start_mouse_hook() -> Option<MouseHook> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, bool)>();
+    let join = std::thread::Builder::new()
+        .name("rf-mousehook".to_string())
+        .spawn(move || {
+            // SAFETY: creates this thread's message queue, installs a low-level mouse hook and
+            // pumps messages until stop_mouse_hook posts WM_QUIT.
+            let (tid, hook) = unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let tid = GetCurrentThreadId();
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
+                (tid, hook)
+            };
+            let _ = tx.send((tid, hook.is_some()));
+            let Some(hook) = hook else {
+                return;
+            };
+            // SAFETY: standard message loop for the hook thread; the system calls the hook
+            // procedure through this loop while it is pumped.
+            unsafe {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        })
+        .ok()?;
+    // `recv` returns Err when the thread stopped before reporting, and Ok with `false` when
+    // the hook could not be installed; both mean no hook thread is left running.
+    let (thread_id, ok) = match rx.recv() {
+        Ok(reply) => reply,
+        Err(_) => {
+            let _ = join.join();
+            return None;
+        }
+    };
+    if !ok {
+        let _ = join.join();
+        return None;
+    }
+    Some(MouseHook { thread_id, join })
+}
+
+/// Stop the hook thread: it leaves its message loop, removes the hook and exits.
+fn stop_mouse_hook(hook: MouseHook) {
+    // SAFETY: posts WM_QUIT to the hook thread's message queue.
+    unsafe {
+        let _ = PostThreadMessageW(hook.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    let _ = hook.join.join();
 }
 
 fn is_desktop_surface(hwnd: HWND) -> bool {
@@ -1817,23 +1924,17 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> 
             let under = WindowFromPoint(info.pt);
             if is_desktop_surface(under) {
                 let under_class = win::class_name(under);
-                let target = try_with_app(|app| {
-                    if app.exiting {
-                        return None;
+                // While Explorer's own icons are visible next to our windows, a double-click
+                // on them belongs to Explorer, not to us.
+                let explorer_icons_visible = !HOOK_EXPLORER_ICONS_HIDDEN.load(Ordering::Relaxed);
+                let skip = explorer_icons_visible
+                    && matches!(under_class.as_str(), "SHELLDLL_DefView" | "SysListView32");
+                if !skip {
+                    let target = HOOK_TARGET.load(Ordering::Relaxed);
+                    if target != 0 {
+                        let top = HWND(target as *mut c_void);
+                        let _ = PostMessageW(Some(top), WM_HOOK_TOGGLE, WPARAM(0), LPARAM(0));
                     }
-                    // While Explorer's own icons are visible next to our windows, a
-                    // double-click on them belongs to Explorer, not to us.
-                    let explorer_icons_visible = !app.hides_explorer_icons();
-                    if explorer_icons_visible
-                        && matches!(under_class.as_str(), "SHELLDLL_DefView" | "SysListView32")
-                    {
-                        return None;
-                    }
-                    Some(app.top)
-                })
-                .flatten();
-                if let Some(top) = target {
-                    let _ = PostMessageW(Some(top), WM_HOOK_TOGGLE, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -1856,13 +1957,14 @@ fn teardown(app: &mut App) {
         app.hotkey = false;
     }
     if let Some(hook) = app.hook.take() {
-        // SAFETY: removes a hook this process installed.
-        let _ = unsafe { UnhookWindowsHookEx(hook) };
+        stop_mouse_hook(hook);
     }
     // SAFETY: stops the timers this process started on its own window.
     let _ = unsafe { KillTimer(Some(app.top), TIMER_POLL) };
     let _ = unsafe { KillTimer(Some(app.top), TIMER_ANIM) };
     let _ = unsafe { KillTimer(Some(app.top), TIMER_FADE) };
+    let _ = unsafe { KillTimer(Some(app.top), TIMER_ICONS) };
+    app.icons_scheduled = false;
 }
 
 fn do_exit() {
@@ -1912,13 +2014,63 @@ pub fn shutdown() {
 
 /// Install the app state and start UI side effects.
 pub fn start(app: App) {
+    let top = app.top;
     set_app(app);
     with_app(|app| {
         sync_icons_visibility(app);
         update_mouse_hook(app);
     });
-    run_effects(vec![Effect::SyncWindows]);
-    schedule_icon_prefetch();
+    // Sync and paint from the message loop, so the app is already pumping messages while the
+    // first frames are drawn.
+    // SAFETY: posts a message to this process's own host window.
+    unsafe {
+        let _ = PostMessageW(Some(top), WM_START, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Collect finished icons and repaint only the fences and free icons that use them.
+fn paint_ready_icons() {
+    let ready = icons::take_ready();
+    if ready.is_empty() {
+        return;
+    }
+    let effects = try_with_app(|app| icon_redraw_effects(app, &ready)).unwrap_or_default();
+    run_effects(effects);
+}
+
+/// Effects to show icons that just became ready: only fences and free icons that use one of
+/// the ready keys are repainted.
+fn icon_redraw_effects(app: &App, ready: &[(String, i32)]) -> Vec<Effect> {
+    let ready_keys: HashSet<(&str, i32)> = ready
+        .iter()
+        .map(|(key, size)| (key.as_str(), *size))
+        .collect();
+    let mut effects = Vec::new();
+    for f in &app.cfg.fences {
+        if !app.views.contains_key(&f.id) {
+            continue;
+        }
+        let size = fence_metrics(&app.cfg, f).icon;
+        if f.items
+            .iter()
+            .any(|key| ready_keys.contains(&(key.as_str(), size)))
+        {
+            effects.push(Effect::Redraw(f.id));
+        }
+    }
+    if !app.cfg.desktop_icons.is_empty() {
+        let area = default_area(app);
+        let size = area_metrics(&app.cfg, &area).icon;
+        if app
+            .cfg
+            .desktop_icons
+            .iter()
+            .any(|key| ready_keys.contains(&(key.as_str(), size)))
+        {
+            effects.push(Effect::RedrawFree);
+        }
+    }
+    effects
 }
 
 /// Queue every icon that is not in memory yet for the background loader, so fences never wait
