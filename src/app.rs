@@ -296,6 +296,7 @@ impl App {
         area_override: Option<Rect>,
         scan_dirs: Vec<PathBuf>,
     ) -> App {
+        let shell_notify = notify::register(top, WM_SHELL_CHANGE);
         let app = App {
             cfg,
             items,
@@ -312,7 +313,7 @@ impl App {
             selection_anchor: None,
             fence_dpi: HashMap::new(),
             work_areas: win::monitor_work_areas(),
-            shell_notify: notify::register(top, WM_SHELL_CHANGE),
+            shell_notify,
             scan_dirty: true,
             last_scan_ms: 0,
             hotkey: false,

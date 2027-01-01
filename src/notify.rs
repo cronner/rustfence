@@ -3,9 +3,8 @@
 //! `SHChangeNotifyRegister` tells us when Explorer sees a file, folder or association change.
 //! The app then rescans the desktop at once instead of waiting for the next poll.
 //!
-//! The desktop and public desktop known-folder PIDLs are registered in one call. The shell
-//! keeps using the PIDLs until the registration is removed, so they stay allocated here and
-//! are freed in `Drop`.
+//! Each folder gets its own registration with one PIDL entry. The shell keeps using the PIDLs
+//! until the registration is removed, so they stay allocated here and are freed in `Drop`.
 //!
 //! The `windows` crate only exposes `SHChangeNotifyRegister` and `SHGetKnownFolderIDList` when
 //! its `Win32_UI_Shell_Common` feature is enabled. That feature is not enabled in this
@@ -55,20 +54,21 @@ unsafe extern "system" {
     fn SHChangeNotifyDeregister(ulid: u32) -> BOOL;
 }
 
-/// A live shell change-notification registration. Dropping it removes the registration and
-/// frees the PIDLs it was registered with.
+/// A live shell change-notification registration. Dropping it removes the registrations and
+/// frees the PIDLs they were registered with.
 pub struct ShellNotify {
-    registration: u32,
+    registrations: Vec<u32>,
     pidls: Vec<*mut c_void>,
 }
 
 /// Register `hwnd` to receive `message` whenever the Desktop or Public Desktop changes.
-/// Returns `None` when the window is null or the shell rejects the registration.
+/// Returns `None` when the window is null or the shell rejects every registration.
 pub fn register(hwnd: HWND, message: u32) -> Option<ShellNotify> {
     if hwnd.0.is_null() {
         return None;
     }
 
+    let mut registrations: Vec<u32> = Vec::with_capacity(2);
     let mut pidls: Vec<*mut c_void> = Vec::with_capacity(2);
     for folder in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop] {
         let mut pidl: *mut c_void = null_mut();
@@ -82,58 +82,53 @@ pub fn register(hwnd: HWND, message: u32) -> Option<ShellNotify> {
                 &mut pidl,
             )
         };
-        if hr.0 >= 0 && !pidl.is_null() {
-            pidls.push(pidl);
+        if hr.0 < 0 || pidl.is_null() {
+            continue;
         }
-    }
-    if pidls.is_empty() {
-        return None;
-    }
 
-    let entries: Vec<ShChangeNotifyEntry> = pidls
-        .iter()
-        .map(|&pidl| ShChangeNotifyEntry {
+        let entry = ShChangeNotifyEntry {
             pidl,
             recursive: BOOL(0),
-        })
-        .collect();
-
-    // SAFETY: `hwnd` is a valid window or null (checked above), `entries` is a live array of
-    // `centries` entries and the shell copies what it needs for the callback registration.
-    let registration = unsafe {
-        SHChangeNotifyRegister(
-            hwnd,
-            SHCNRF_SHELL_LEVEL | SHCNRF_INTERRUPT_LEVEL,
-            SHCNE_DISKEVENTS.0 as i32,
-            message,
-            entries.len() as i32,
-            entries.as_ptr(),
-        )
-    };
-    if registration == 0 {
-        for pidl in pidls {
-            // SAFETY: PIDLs allocated by the COM task allocator above.
+        };
+        // SAFETY: one live entry; the shell copies it during the call and keeps using the
+        // PIDL, which stays allocated until `Drop`.
+        let registration = unsafe {
+            SHChangeNotifyRegister(
+                hwnd,
+                SHCNRF_SHELL_LEVEL | SHCNRF_INTERRUPT_LEVEL,
+                SHCNE_DISKEVENTS.0 as i32,
+                message,
+                1,
+                &entry,
+            )
+        };
+        if registration != 0 {
+            registrations.push(registration);
+            pidls.push(pidl);
+        } else {
+            // SAFETY: PIDL allocated by the COM task allocator above.
             unsafe {
                 CoTaskMemFree(Some(pidl as *const c_void));
             }
         }
+    }
+    if registrations.is_empty() {
         return None;
     }
 
     Some(ShellNotify {
-        registration,
+        registrations,
         pidls,
     })
 }
 
 impl Drop for ShellNotify {
     fn drop(&mut self) {
-        if self.registration != 0 {
-            // SAFETY: removes the registration created for this value.
+        for registration in self.registrations.drain(..) {
+            // SAFETY: removes a registration created for this value.
             unsafe {
-                let _ = SHChangeNotifyDeregister(self.registration);
+                let _ = SHChangeNotifyDeregister(registration);
             }
-            self.registration = 0;
         }
         for pidl in self.pidls.drain(..) {
             // SAFETY: each PIDL was allocated by `SHGetKnownFolderIDList` and freed once here.

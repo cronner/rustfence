@@ -4,6 +4,14 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2027.1.3] - 2027-01-01
+
+### Rettet
+
+- Programmet kunne ikke starte i 2027.1.2, fordi registreringen af skrivebordsnotifikationer
+  sendte både Desktop og Public Desktop i samme kald til Windows. Hver mappe registreres nu for
+  sig, så appen starter normalt igen.
+
 ## [2027.1.2] - 2027-01-01
 
 ### Tilføjet
