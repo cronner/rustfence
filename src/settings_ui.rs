@@ -19,13 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
     CBS_DROPDOWNLIST, CBS_HASSTRINGS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_KILLFOCUS,
-    ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW,
-    RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow,
-    WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_NCDESTROY, WM_SETFONT, WNDCLASS_STYLES, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, GetClientRect, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MINMAXINFO, MessageBoxW, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, WA_ACTIVE,
+    WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WNDCLASS_STYLES, WNDCLASSEXW, WS_CAPTION,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -87,6 +89,7 @@ const ID_IMPORT_LAYOUT: i32 = 143;
 const ID_RULES: i32 = 144;
 const ID_CHECK_UPDATES: i32 = 145;
 const ID_UPDATE_STATUS: i32 = 146;
+const ID_TIP_LABEL: i32 = 147;
 
 /// The colors offered in the color box: the model's palette plus the classic teal glass.
 fn color_choices() -> Vec<(&'static str, String)> {
@@ -166,10 +169,34 @@ struct UiState {
     custom: Option<String>,
 }
 
+/// How a control follows the right edge when the settings window is made wider.
+#[derive(Clone, Copy)]
+enum Anchor {
+    Fixed,
+    /// Move right by the added width, keeping the same size.
+    ShiftRight,
+    /// Keep the left edge and grow by the added width.
+    StretchRight,
+}
+
+struct LayoutItem {
+    hwnd: HWND,
+    rect: (i32, i32, i32, i32),
+    anchor: Anchor,
+}
+
 thread_local! {
     static STATE: RefCell<UiState> = RefCell::new(UiState::default());
     /// The scaled UI font of the open settings window; 0 when none was created.
     static FONT: Cell<isize> = const { Cell::new(0) };
+    /// Every control of the open settings window with its initial rectangle.
+    static LAYOUT: RefCell<Vec<LayoutItem>> = const { RefCell::new(Vec::new()) };
+    /// Initial client width and height of the open settings window.
+    static BASE_CLIENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// Smallest outer window size (the initial layout size).
+    static MIN_TRACK: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// Width delta used by the last layout pass; 0 at the initial layout size.
+    static LAST_DELTA: Cell<i32> = const { Cell::new(0) };
 }
 
 struct FenceRow {
@@ -313,12 +340,13 @@ pub fn open() {
     // whole window, so the bottom controls never end up off-screen.
     let s = (dpi as f32 / 96.0)
         .clamp(1.0, 4.0)
-        .min((center.h - 24).max(1) as f32 / 1080.0)
-        .min((center.w - 24).max(1) as f32 / 860.0)
+        .min((center.h - 64).max(1) as f32 / 1080.0)
+        .min((center.w - 48).max(1) as f32 / 860.0)
         .max(0.6);
     let px = |v: f32| (v * s).round() as i32;
 
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let style =
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
     let ex_style = WS_EX_APPWINDOW;
     let client_w = px(860.0);
     let client_h = px(1080.0);
@@ -352,7 +380,11 @@ pub fn open() {
         ) else {
             return;
         };
+        LAYOUT.with(|l| l.borrow_mut().clear());
         create_controls(hwnd, s, (s * 96.0).round() as u32);
+        BASE_CLIENT.with(|b| b.set((client_w, client_h)));
+        MIN_TRACK.with(|m| m.set((w, h)));
+        LAST_DELTA.with(|d| d.set(0));
         app::try_with_app(|app| app.settings = Some(hwnd));
         refresh(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -367,9 +399,18 @@ pub fn open() {
 struct Ctl {
     parent: HWND,
     font: HGDIOBJ,
+    base_w: i32,
+    margin: i32,
 }
 
 impl Ctl {
+    fn remember(&self, hwnd: HWND, rect: (i32, i32, i32, i32), anchor: Anchor) {
+        // Fixed controls never move, so only anchored controls need a layout entry.
+        if !hwnd.0.is_null() && !matches!(anchor, Anchor::Fixed) {
+            LAYOUT.with(|l| l.borrow_mut().push(LayoutItem { hwnd, rect, anchor }));
+        }
+    }
+
     /// Create one child control and give it the scaled UI font.
     fn add(
         &self,
@@ -414,7 +455,7 @@ impl Ctl {
     }
 
     fn group(&self, text: &str, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("BUTTON"),
             text,
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
@@ -422,6 +463,13 @@ impl Ctl {
             0,
             r,
         );
+        // Groups that end at the right margin grow with the window.
+        let anchor = if r.2 >= self.base_w - self.margin {
+            Anchor::StretchRight
+        } else {
+            Anchor::Fixed
+        };
+        self.remember(h, r, anchor);
     }
 
     fn label(&self, text: &str, r: (i32, i32, i32, i32)) {
@@ -429,7 +477,7 @@ impl Ctl {
     }
 
     fn label_id(&self, id: i32, text: &str, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("STATIC"),
             text,
             WS_CHILD | WS_VISIBLE,
@@ -437,10 +485,16 @@ impl Ctl {
             id,
             r,
         );
+        let anchor = if id == ID_UPDATE_STATUS || id == ID_TIP_LABEL {
+            Anchor::StretchRight
+        } else {
+            Anchor::Fixed
+        };
+        self.remember(h, r, anchor);
     }
 
     fn button(&self, id: i32, text: &str, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("BUTTON"),
             text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
@@ -448,11 +502,17 @@ impl Ctl {
             id,
             r,
         );
+        let anchor = if matches!(id, ID_ADD_ITEM | ID_RESET_LOOK | ID_CLOSE) {
+            Anchor::ShiftRight
+        } else {
+            Anchor::Fixed
+        };
+        self.remember(h, r, anchor);
     }
 
     /// A push button that Enter activates, so Enter in the name box applies the name.
     fn default_button(&self, id: i32, text: &str, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("BUTTON"),
             text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
@@ -460,10 +520,11 @@ impl Ctl {
             id,
             r,
         );
+        self.remember(h, r, Anchor::Fixed);
     }
 
     fn checkbox(&self, id: i32, text: &str, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("BUTTON"),
             text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
@@ -471,10 +532,11 @@ impl Ctl {
             id,
             r,
         );
+        self.remember(h, r, Anchor::Fixed);
     }
 
     fn listbox(&self, id: i32, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("LISTBOX"),
             "",
             WS_CHILD
@@ -486,10 +548,16 @@ impl Ctl {
             id,
             r,
         );
+        let anchor = if id == ID_ITEM_LIST {
+            Anchor::StretchRight
+        } else {
+            Anchor::Fixed
+        };
+        self.remember(h, r, anchor);
     }
 
     fn combobox(&self, id: i32, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("COMBOBOX"),
             "",
             WS_CHILD
@@ -501,10 +569,16 @@ impl Ctl {
             id,
             r,
         );
+        let anchor = if id == ID_ADD_COMBO {
+            Anchor::StretchRight
+        } else {
+            Anchor::Fixed
+        };
+        self.remember(h, r, anchor);
     }
 
     fn edit(&self, id: i32, r: (i32, i32, i32, i32)) {
-        self.add(
+        let h = self.add(
             w!("EDIT"),
             "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
@@ -512,6 +586,7 @@ impl Ctl {
             id,
             r,
         );
+        self.remember(h, r, Anchor::Fixed);
     }
 }
 
@@ -540,7 +615,12 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
         FONT.with(|f| f.set(created.0 as isize));
         HGDIOBJ(created.0)
     };
-    let c = Ctl { parent: hwnd, font };
+    let c = Ctl {
+        parent: hwnd,
+        font,
+        base_w: px(860.0),
+        margin: px(12.0),
+    };
 
     // Left: the fences and their own settings.
     c.group("Fences", (px(12.0), px(10.0), px(418.0), px(386.0)));
@@ -618,7 +698,8 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
         "Add",
         (px(738.0), px(308.0), px(100.0), px(28.0)),
     );
-    c.label(
+    c.label_id(
+        ID_TIP_LABEL,
         "Tip: drag icons between fences on the desktop to reorder them.",
         (px(452.0), px(346.0), px(386.0), px(18.0)),
     );
@@ -855,6 +936,42 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
         &update::status_text(),
         (px(478.0), px(987.0), px(356.0), px(20.0)),
     );
+}
+
+/// Reposition controls after a resize: groups, the icon list and right-side buttons follow
+/// the new width, so nothing is left outside the right edge when the window grows.
+unsafe fn apply_layout(hwnd: HWND) {
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a valid out-pointer for our own window.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() || rc.right <= rc.left {
+        return;
+    }
+    let (base_w, _) = BASE_CLIENT.with(|b| b.get());
+    if base_w <= 0 {
+        return;
+    }
+    let delta = (rc.right - rc.left) - base_w;
+    if LAST_DELTA.with(|d| d.get()) == delta {
+        return;
+    }
+    LAST_DELTA.with(|d| d.set(delta));
+    LAYOUT.with(|items| {
+        for item in items.borrow().iter() {
+            let (x, y, w, h) = match item.anchor {
+                Anchor::Fixed => item.rect,
+                Anchor::ShiftRight => (item.rect.0 + delta, item.rect.1, item.rect.2, item.rect.3),
+                Anchor::StretchRight => (
+                    item.rect.0,
+                    item.rect.1,
+                    (item.rect.2 + delta).max(item.rect.2),
+                    item.rect.3,
+                ),
+            };
+            // SAFETY: moves/resizes one of our own child controls without changing z-order.
+            let _ =
+                unsafe { SetWindowPos(item.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    });
 }
 
 fn item_name(app: &App, key: &str) -> String {
@@ -1827,12 +1944,33 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_GETMINMAXINFO => {
+            // Never let the window become smaller than its initial layout, so controls in the
+            // right column cannot be cut off.
+            let (mw, mh) = MIN_TRACK.with(|m| m.get());
+            if mw > 0 && mh > 0 {
+                // SAFETY: Windows passes a valid MINMAXINFO pointer in lParam.
+                let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(mw);
+                info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(mh);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            // SAFETY: repositions our own child controls after the window size changed.
+            unsafe { apply_layout(hwnd) };
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_NCDESTROY => {
             app::try_with_app(|app| app.settings = None);
+            LAYOUT.with(|l| l.borrow_mut().clear());
+            BASE_CLIENT.with(|b| b.set((0, 0)));
+            MIN_TRACK.with(|m| m.set((0, 0)));
+            LAST_DELTA.with(|d| d.set(0));
             FONT.with(|f| {
                 let raw = f.replace(0);
                 if raw != 0 {

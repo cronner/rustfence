@@ -4,6 +4,15 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2027.1.5] - 2027-01-01
+
+### Rettet
+
+- Indstillingsvinduet kan nu ændres i størrelse. De højre grupper, ikonlisten, feltet
+  «Add icon» og knapperne «Add», «Reset appearance» og «Close» følger med, når vinduet gøres
+  bredere. Vinduet kan ikke gøres mindre end den oprindelige størrelse, så felterne ikke
+  klippes af til højre.
+
 ## [2027.1.4] - 2027-01-01
 
 ### Rettet

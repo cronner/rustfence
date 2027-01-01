@@ -3,7 +3,7 @@ name = "rustfence"
 # Calendar versioning like Home Assistant: YYYY.MONTH.PATCH, where MONTH is the release
 # month without a leading zero. Bump PATCH for each fix release in the same month
 # (2027.1.0, 2027.1.1, ...); the next month starts at 2027.2.0.
-version = "2027.1.4"
+version = "2027.1.5"
 edition = "2024"
 description = "A fast, light desktop icon organizer for Windows, in Rust"
 license = "GPL-3.0-or-later"
