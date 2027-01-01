@@ -18,8 +18,8 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
-    VK_SPACE,
+    GetDoubleClickTime, GetKeyState, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey,
+    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,23 +32,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowsHookExW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::commands;
 use crate::desktop::{self, DesktopLayer};
+use crate::hotkey;
 use crate::icons;
 use crate::ipc;
 use crate::items;
 use crate::layout::{self, Hot, Metrics, Rect};
 use crate::model::{self, Config, DesktopItem, Fence};
+use crate::notify::{self, ShellNotify};
 use crate::paint::{self, FencePaint, FreeIconPaint, GhostPaint};
 use crate::rename;
 use crate::settings_ui;
@@ -62,8 +65,13 @@ pub const WM_SETTINGS: u32 = WM_APP + 4;
 pub const WM_ICONS_READY: u32 = WM_APP + 5;
 /// First window sync and paint, queued so the message loop is already running.
 pub const WM_START: u32 = WM_APP + 6;
+/// Shell change notification for the desktop folders.
+pub const WM_SHELL_CHANGE: u32 = WM_APP + 7;
+const WM_UPDATE_STATUS: u32 = WM_APP + 8;
 pub const TIMER_POLL: usize = 1;
 pub const POLL_MS: u32 = 2000;
+/// Safety-net rescan interval; normal updates arrive through shell notifications.
+const SCAN_FALLBACK_MS: u64 = 15_000;
 /// Timer for the collapse/unfold height animation.
 pub const TIMER_ANIM: usize = 2;
 /// Timer for the quick-hide fade animation.
@@ -94,6 +102,7 @@ const CMD_LOCK: u32 = 113;
 const CMD_REMOVE_FENCE: u32 = 114;
 const CMD_LOCK_ALL: u32 = 115;
 const CMD_UNLOCK_ALL: u32 = 116;
+const CMD_SOLO: u32 = 117;
 const CMD_COLOR_BASE: u32 = 120;
 const CMD_COLOR_TEAL: u32 = CMD_COLOR_BASE + model::COLORS.len() as u32;
 const CMD_OPEN_ITEM: u32 = 190;
@@ -165,13 +174,14 @@ impl Cursors {
 }
 
 /// Per-fence runtime state (not persisted).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ViewState {
     hwnd: HWND,
     scroll: i32,
     hover: Hot,
-    selected: Option<usize>,
     tracking: bool,
+    /// Type-to-find query for this fence.
+    search: String,
 }
 
 /// Runtime state for one free desktop icon window (not persisted).
@@ -179,7 +189,6 @@ struct ViewState {
 struct FreeView {
     hwnd: HWND,
     hover: bool,
-    selected: bool,
     tracking: bool,
 }
 
@@ -212,6 +221,8 @@ enum Drag {
 struct MenuCtx {
     fence: Option<u64>,
     item: Option<String>,
+    /// All selected item keys the menu action applies to.
+    items: Vec<String>,
     move_targets: Vec<(u64, String)>,
 }
 
@@ -227,6 +238,22 @@ pub struct App {
     /// The settings window while it is open.
     pub(crate) settings: Option<HWND>,
     pub(crate) peek: bool,
+    /// Fence shown alone while all other fences and free icons are hidden.
+    solo: Option<u64>,
+    /// Selected item keys across fences and free icons.
+    selected: HashSet<String>,
+    /// Start of a Shift-click range selection: `(fence id, item key)`.
+    selection_anchor: Option<(u64, String)>,
+    /// Last known DPI per fence, used to rescale geometry on DPI changes.
+    fence_dpi: HashMap<u64, u32>,
+    /// Last known monitor work areas, used to catch missed display messages.
+    work_areas: Vec<Rect>,
+    /// Live shell change notification registration for the desktop folders.
+    shell_notify: Option<ShellNotify>,
+    /// True when a shell notification asked for a rescan.
+    scan_dirty: bool,
+    /// Tick time of the last desktop scan.
+    last_scan_ms: u64,
     /// True while the global show/hide hotkey is registered.
     pub(crate) hotkey: bool,
     pub(crate) icons_hidden: bool,
@@ -269,7 +296,7 @@ impl App {
         area_override: Option<Rect>,
         scan_dirs: Vec<PathBuf>,
     ) -> App {
-        App {
+        let app = App {
             cfg,
             items,
             views: HashMap::new(),
@@ -280,6 +307,14 @@ impl App {
             overlay,
             settings: None,
             peek: false,
+            solo: None,
+            selected: HashSet::new(),
+            selection_anchor: None,
+            fence_dpi: HashMap::new(),
+            work_areas: win::monitor_work_areas(),
+            shell_notify: notify::register(top, WM_SHELL_CHANGE),
+            scan_dirty: true,
+            last_scan_ms: 0,
             hotkey: false,
             icons_hidden: false,
             drag: Drag::None,
@@ -300,7 +335,9 @@ impl App {
             exiting: false,
             collapse_anims: HashMap::new(),
             peek_fade: None,
-        }
+        };
+        crate::update::check_in_background(top, WM_UPDATE_STATUS);
+        app
     }
 
     /// True when the user wants Explorer's own desktop icons hidden while RustFence runs.
@@ -310,9 +347,22 @@ impl App {
 
     /// Clear the selection and scroll offset of one fence view.
     pub(crate) fn reset_view(&mut self, id: u64) {
+        let keys: HashSet<String> = self
+            .cfg
+            .find(id)
+            .map(|f| f.items.iter().cloned().collect())
+            .unwrap_or_default();
         if let Some(v) = self.views.get_mut(&id) {
-            v.selected = None;
             v.scroll = 0;
+            v.search.clear();
+        }
+        self.selected.retain(|k| !keys.contains(k));
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|(fid, _)| *fid == id)
+        {
+            self.selection_anchor = None;
         }
     }
 }
@@ -347,8 +397,16 @@ pub(crate) enum Effect {
         handles: Vec<HWND>,
         show: bool,
     },
+    /// Per-window visibility (used by "Show only this fence").
+    SetVisible(Vec<(HWND, bool)>),
     /// Open (or bring back) the settings window.
     OpenSettings,
+    /// Apply an imported config, save it and rebuild the live windows.
+    ApplyConfig(Box<Config>),
+    /// Re-register the global hotkey after the config changed it.
+    RegisterHotkey,
+    /// Monitors, DPI or taskbar work area changed.
+    DisplayChanged,
     Exit,
 }
 
@@ -392,7 +450,7 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
         Hot::Icon(_) => Hot::None,
         other => other,
     };
-    let selected = view.selected.filter(|&i| i < n);
+    let selected: HashSet<String> = app.selected.clone();
     let drag_source = match &app.drag {
         Drag::Icon {
             from, from_index, ..
@@ -422,6 +480,7 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
             items,
             hover,
             selected,
+            search: view.search.clone(),
             drag_source,
             drop_slot,
             scroll,
@@ -530,7 +589,7 @@ fn free_jobs(app: &App) -> Vec<(HWND, FreeIconPaint, String, i32, i32)> {
                     name: item.name.clone(),
                     m,
                     hover: view.hover,
-                    selected: view.selected,
+                    selected: app.selected.contains(key),
                     fade: fade_byte(app),
                 },
                 key.clone(),
@@ -673,6 +732,40 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        m if m != 0 && m == WM_SHELL_CHANGE => {
+            with_effects(|app| {
+                if app.exiting {
+                    return Vec::new();
+                }
+                app.scan_dirty = true;
+                vec![Effect::Poll]
+            });
+            LRESULT(0)
+        }
+        // The background update check finished: update only the status line if the
+        // settings window is open, so unsaved typing in other fields is not touched.
+        m if m != 0 && m == WM_UPDATE_STATUS => {
+            if let Some(hwnd) = try_with_app(|app| app.settings).flatten()
+                && !hwnd.0.is_null()
+            {
+                crate::settings_ui::refresh_update_status(hwnd);
+            }
+            LRESULT(0)
+        }
+        // Monitor layout, resolution or work area changed: keep every fence reachable.
+        WM_DISPLAYCHANGE => {
+            with_effects(|_| vec![Effect::DisplayChanged]);
+            LRESULT(0)
+        }
+        // WM_DPICHANGED: the window moved to a monitor with another scale.
+        0x02E0 => {
+            with_effects(|_| vec![Effect::DisplayChanged]);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if wp.0 == 0x002A => {
+            with_effects(|_| vec![Effect::DisplayChanged]);
+            LRESULT(0)
+        }
         m if m != 0 && m == tray::taskbar_created_message() => {
             // Explorer restarted: the notification area is new, so add our icon again.
             if let Some(top) = try_with_app(|app| {
@@ -933,16 +1026,21 @@ fn free_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
         }
         WM_LBUTTONDOWN => {
             let screen = win::client_to_screen(hwnd, win::lparam_x(lp), win::lparam_y(lp));
-            let mut effects = select_free(app, Some(&key));
-            app.drag = Drag::Icon {
-                key,
-                from: DESKTOP_SOURCE,
-                from_index: 0,
-                start: screen,
-                active: false,
-                hover: None,
-            };
-            effects.push(Effect::Capture(hwnd));
+            let ordered = app.cfg.desktop_icons.clone();
+            let ctrl = ctrl_down();
+            let shift = shift_down();
+            let mut effects = select_click(app, DESKTOP_SOURCE, &ordered, &key, ctrl, shift);
+            if !ctrl && !shift {
+                app.drag = Drag::Icon {
+                    key,
+                    from: DESKTOP_SOURCE,
+                    from_index: 0,
+                    start: screen,
+                    active: false,
+                    hover: None,
+                };
+                effects.push(Effect::Capture(hwnd));
+            }
             Some(effects)
         }
         WM_LBUTTONUP => {
@@ -971,7 +1069,11 @@ fn free_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
         WM_RBUTTONDOWN => Some(vec![]),
         WM_RBUTTONUP => {
             app.menu_pos = win::client_to_screen(hwnd, win::lparam_x(lp), win::lparam_y(lp));
-            let mut effects = select_free(app, Some(&key));
+            let mut effects = if app.selected.contains(&key) && !app.selected.is_empty() {
+                Vec::new()
+            } else {
+                select_only(app, DESKTOP_SOURCE, &key)
+            };
             effects.push(Effect::FenceMenu {
                 fence: DESKTOP_SOURCE,
                 item: Some(key),
@@ -1041,7 +1143,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
     let fidx = app.cfg.fences.iter().position(|f| f.id == id)?;
     let f = app.cfg.fences[fidx].clone();
     let m = fence_metrics(&app.cfg, &f);
-    let view = *app.views.get(&id)?;
+    let view = app.views.get(&id)?.clone();
     let n = f.items.len();
 
     match msg {
@@ -1202,6 +1304,9 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
             let cx = win::lparam_x(lp);
             let cy = win::lparam_y(lp);
             let screen = win::client_to_screen(hwnd, cx, cy);
+            // Clicking a fence gives it keyboard focus so type-to-find works.
+            // SAFETY: focus call on our own fence window.
+            let _ = unsafe { SetFocus(Some(hwnd)) };
             let hot = layout::hit_test(&f, n, view.scroll, &m, cx - m.shadow, cy - m.shadow);
             let mut effects = Vec::new();
             raise_fence(app, id);
@@ -1212,18 +1317,22 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                     effects.push(Effect::SaveConfig);
                 }
                 Hot::Icon(i) => {
-                    effects.extend(select_item(app, id, Some(i)));
-                    if !f.locked && i < n {
+                    if i < n {
                         let key = f.items[i].clone();
-                        app.drag = Drag::Icon {
-                            key,
-                            from: id,
-                            from_index: i,
-                            start: screen,
-                            active: false,
-                            hover: None,
-                        };
-                        effects.push(Effect::Capture(hwnd));
+                        let ctrl = ctrl_down();
+                        let shift = shift_down();
+                        effects.extend(select_click(app, id, &f.items, &key, ctrl, shift));
+                        if !f.locked && !ctrl && !shift {
+                            app.drag = Drag::Icon {
+                                key,
+                                from: id,
+                                from_index: i,
+                                start: screen,
+                                active: false,
+                                hover: None,
+                            };
+                            effects.push(Effect::Capture(hwnd));
+                        }
                     }
                 }
                 Hot::Title => {
@@ -1238,7 +1347,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                     }
                 }
                 Hot::Body => {
-                    effects.extend(select_item(app, id, None));
+                    effects.extend(clear_selections(app));
                     if !f.locked {
                         app.drag = Drag::Fence {
                             id,
@@ -1344,10 +1453,16 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
             app.menu_pos = win::client_to_screen(hwnd, cx, cy);
             match hot {
                 Hot::Icon(i) => {
-                    effects.extend(select_item(app, id, Some(i)));
+                    let key = f.items.get(i).cloned();
+                    if let Some(k) = &key {
+                        if !(app.selected.contains(k) && !app.selected.is_empty()) {
+                            effects.extend(select_only(app, id, k));
+                        }
+                        app.selection_anchor = Some((id, k.clone()));
+                    }
                     effects.push(Effect::FenceMenu {
                         fence: id,
-                        item: f.items.get(i).cloned(),
+                        item: key,
                     });
                 }
                 _ => effects.push(Effect::FenceMenu {
@@ -1357,8 +1472,96 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
             }
             Some(effects)
         }
+        WM_CHAR => {
+            let ch = char::from_u32(wp.0 as u32)?;
+            if ch.is_control() || ctrl_down() {
+                return Some(vec![]);
+            }
+            let items = resolve_items(&f, &app.items);
+            let mut next = view.clone();
+            next.search.push(ch);
+            next.scroll = search_scroll(&f, &items, &m, &next, false);
+            if let Some(v) = app.views.get_mut(&id) {
+                *v = next;
+            }
+            Some(vec![Effect::Redraw(id)])
+        }
+        WM_KEYDOWN => {
+            let vk = wp.0 as u16 as i32;
+            if vk == VK_ESCAPE.0 as i32 {
+                if view.search.is_empty() {
+                    return Some(clear_selections(app));
+                }
+                if let Some(v) = app.views.get_mut(&id) {
+                    v.search.clear();
+                    v.scroll = 0;
+                }
+                return Some(vec![Effect::Redraw(id)]);
+            }
+            if vk == VK_BACK.0 as i32 {
+                let items = resolve_items(&f, &app.items);
+                let mut next = view.clone();
+                next.search.pop();
+                next.scroll = search_scroll(&f, &items, &m, &next, false);
+                if let Some(v) = app.views.get_mut(&id) {
+                    *v = next;
+                }
+                return Some(vec![Effect::Redraw(id)]);
+            }
+            if vk == VK_RETURN.0 as i32 && !view.search.is_empty() {
+                let items = resolve_items(&f, &app.items);
+                let mut next = view.clone();
+                next.scroll = search_scroll(&f, &items, &m, &next, true);
+                if let Some(v) = app.views.get_mut(&id) {
+                    *v = next;
+                }
+                return Some(vec![Effect::Redraw(id)]);
+            }
+            None
+        }
         _ => None,
     }
+}
+
+fn search_hits(items: &[DesktopItem], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.name.to_lowercase().contains(&q) || it.key.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Scroll so a search match is centered; with `next`, move to the match after the viewport.
+fn search_scroll(
+    f: &Fence,
+    items: &[DesktopItem],
+    m: &Metrics,
+    view: &ViewState,
+    next: bool,
+) -> i32 {
+    let hits = search_hits(items, &view.search);
+    let Some(&hit) = hits.first() else {
+        return 0;
+    };
+    let cols = layout::cols(f, m);
+    let visible = layout::body_height(f, m);
+    let center = (visible - m.cell_h) / 2;
+    let chosen = if next {
+        hits.iter()
+            .copied()
+            .find(|i| ((*i / cols) as i32) * m.cell_h > view.scroll + center)
+            .unwrap_or(hit)
+    } else {
+        hit
+    };
+    let row = (chosen / cols) as i32;
+    let target = row * m.cell_h - center;
+    layout::clamp_scroll(target.max(0), f, items.len(), m)
 }
 
 fn raise_fence(app: &mut App, id: u64) {
@@ -1404,7 +1607,6 @@ fn toggle_collapse(app: &mut App, fidx: usize) {
     if let Some(v) = app.views.get_mut(&id) {
         v.scroll = 0;
         v.hover = Hot::None;
-        v.selected = None;
     }
     if to_h != from_h {
         app.collapse_anims.insert(id, (from_h, to_h, now_ms()));
@@ -1417,69 +1619,122 @@ fn toggle_collapse(app: &mut App, fidx: usize) {
     }
 }
 
-fn select_item(app: &mut App, fence_id: u64, sel: Option<usize>) -> Vec<Effect> {
+/// Redraw every fence and free icon that contains any key in `keys`.
+fn selection_redraw(app: &App, keys: &HashSet<String>) -> Vec<Effect> {
     let mut effects = Vec::new();
-    for (id, v) in app.views.iter_mut() {
-        if *id == fence_id {
-            if v.selected != sel {
-                v.selected = sel;
-                effects.push(Effect::Redraw(*id));
-            }
-        } else if v.selected.take().is_some() {
-            effects.push(Effect::Redraw(*id));
+    for f in &app.cfg.fences {
+        if app.views.contains_key(&f.id) && f.items.iter().any(|k| keys.contains(k)) {
+            effects.push(Effect::Redraw(f.id));
         }
     }
-    if clear_free_selection(app) {
+    if app.cfg.desktop_icons.iter().any(|k| keys.contains(k)) {
         effects.push(Effect::RedrawFree);
     }
     effects
 }
 
-/// Deselect every free desktop icon; returns true when something changed.
-fn clear_free_selection(app: &mut App) -> bool {
-    let mut changed = false;
-    for v in app.free.values_mut() {
-        if v.selected {
-            v.selected = false;
-            changed = true;
-        }
+fn set_selection(app: &mut App, next: HashSet<String>) -> Vec<Effect> {
+    if app.selected == next {
+        return Vec::new();
     }
-    changed
-}
-
-/// Select one free desktop icon (or none) and clear every fence selection.
-fn select_free(app: &mut App, sel: Option<&str>) -> Vec<Effect> {
-    let mut effects = Vec::new();
-    let mut free_changed = false;
-    for (k, v) in app.free.iter_mut() {
-        let want = sel == Some(k.as_str());
-        if v.selected != want {
-            v.selected = want;
-            free_changed = true;
-        }
-    }
-    if free_changed {
-        effects.push(Effect::RedrawFree);
-    }
-    for (id, v) in app.views.iter_mut() {
-        if v.selected.take().is_some() {
-            effects.push(Effect::Redraw(*id));
-        }
-    }
-    effects
+    let mut affected = app.selected.clone();
+    affected.extend(next.iter().cloned());
+    app.selected = next;
+    selection_redraw(app, &affected)
 }
 
 fn clear_selections(app: &mut App) -> Vec<Effect> {
-    let mut effects = Vec::new();
-    for (id, v) in app.views.iter_mut() {
-        if v.selected.take().is_some() {
-            effects.push(Effect::Redraw(*id));
+    app.selection_anchor = None;
+    set_selection(app, HashSet::new())
+}
+
+fn ctrl_down() -> bool {
+    // SAFETY: reads the keyboard state for the current thread.
+    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+}
+
+fn shift_down() -> bool {
+    // SAFETY: reads the keyboard state for the current thread.
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+/// Handle a left click on one item (fence or free desktop) with Ctrl/Shift multi-selection.
+/// A click on an already selected item keeps the whole selection so the drag moves it all.
+fn select_click(
+    app: &mut App,
+    source: u64,
+    ordered: &[String],
+    key: &str,
+    ctrl: bool,
+    shift: bool,
+) -> Vec<Effect> {
+    if shift {
+        let mut next = if ctrl {
+            app.selected.clone()
+        } else {
+            HashSet::new()
+        };
+        if let Some((anchor_source, anchor_key)) = app.selection_anchor.clone()
+            && anchor_source == source
+            && let (Some(a), Some(b)) = (
+                ordered.iter().position(|k| k == &anchor_key),
+                ordered.iter().position(|k| k == key),
+            )
+        {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            for k in &ordered[lo..=hi] {
+                next.insert(k.clone());
+            }
+        } else {
+            next.insert(key.to_string());
+            app.selection_anchor = Some((source, key.to_string()));
         }
+        return set_selection(app, next);
     }
-    if clear_free_selection(app) {
-        effects.push(Effect::RedrawFree);
+    if ctrl {
+        let mut next = app.selected.clone();
+        if !next.remove(key) {
+            next.insert(key.to_string());
+        }
+        app.selection_anchor = Some((source, key.to_string()));
+        return set_selection(app, next);
     }
-    effects
+    app.selection_anchor = Some((source, key.to_string()));
+    if app.selected.contains(key) && app.selected.len() > 1 {
+        // Keep the selection so dragging any selected icon moves the whole group.
+        return Vec::new();
+    }
+    set_selection(app, HashSet::from([key.to_string()]))
+}
+
+/// Select one item and clear every other selection (right-click behaviour).
+fn select_only(app: &mut App, source: u64, key: &str) -> Vec<Effect> {
+    if app.selected.len() == 1 && app.selected.contains(key) {
+        return Vec::new();
+    }
+    app.selection_anchor = Some((source, key.to_string()));
+    set_selection(app, HashSet::from([key.to_string()]))
+}
+
+/// Drop selected keys whose items disappeared and return the redraw effects.
+fn prune_selection(app: &mut App) -> Vec<Effect> {
+    let valid: HashSet<String> = app
+        .cfg
+        .fences
+        .iter()
+        .flat_map(|f| f.items.iter().cloned())
+        .chain(app.cfg.desktop_icons.iter().cloned())
+        .collect();
+    let old = app.selected.clone();
+    app.selected.retain(|k| valid.contains(k));
+    if let Some((_, anchor)) = &app.selection_anchor
+        && !valid.contains(anchor)
+    {
+        app.selection_anchor = None;
+    }
+    let mut affected = old;
+    affected.extend(app.selected.iter().cloned());
+    selection_redraw(app, &affected)
 }
 
 /// The topmost expanded, unlocked fence whose panel contains the screen point; returns the
@@ -1579,41 +1834,79 @@ fn finish_drag(app: &mut App, effects: &mut Vec<Effect>) {
                     let m = fence_metrics(&app.cfg, f);
                     m.panel_rect(f).contains(cx, cy)
                 });
-                if let Some((target, slot)) = hover {
-                    let moved = if from == DESKTOP_SOURCE {
-                        app.cfg.move_item_from_desktop(&key, target, slot)
-                    } else {
-                        app.cfg.move_item(&key, target, slot)
-                    };
-                    if moved {
-                        effects.push(Effect::SaveConfig);
-                        if let Some(pos) = app
-                            .cfg
-                            .find(target)
-                            .and_then(|tf| tf.items.iter().position(|k| k == &key))
-                            && let Some(v) = app.views.get_mut(&target)
-                        {
-                            v.selected = Some(pos);
+                // Dragging any selected icon moves the whole selection; a plain icon moves alone.
+                let keys: Vec<String> = if app.selected.contains(&key) && app.selected.len() > 1 {
+                    let mut ordered: Vec<String> = Vec::new();
+                    if from != DESKTOP_SOURCE
+                        && let Some(f) = app.cfg.find(from)
+                    {
+                        ordered.extend(f.items.iter().cloned());
+                    }
+                    ordered.extend(app.cfg.desktop_icons.iter().cloned());
+                    for f in &app.cfg.fences {
+                        ordered.extend(f.items.iter().cloned());
+                    }
+                    let mut out: Vec<String> = Vec::new();
+                    for k in ordered {
+                        if app.selected.contains(&k) && !out.contains(&k) {
+                            out.push(k);
                         }
+                    }
+                    if !out.contains(&key) {
+                        out.push(key.clone());
+                    }
+                    out
+                } else {
+                    vec![key.clone()]
+                };
+                if let Some((target, slot)) = hover {
+                    let mut moved_any = false;
+                    let mut insert = slot;
+                    for k in &keys {
+                        let moved = if app.cfg.desktop_icons.iter().any(|d| d == k) {
+                            app.cfg.move_item_from_desktop(k, target, insert)
+                        } else {
+                            app.cfg.move_item(k, target, insert)
+                        };
+                        if moved {
+                            moved_any = true;
+                            insert = insert.saturating_add(1);
+                        }
+                    }
+                    if moved_any {
+                        effects.push(Effect::SaveConfig);
                         effects.push(Effect::SyncWindows);
                     }
                 } else if !over_fence {
+                    let mut moved_any = false;
                     if from == DESKTOP_SOURCE {
-                        // A free icon dropped on the desktop keeps the place where it landed.
-                        if let Some(pos) = free_drop_cell(app, &key, cx, cy)
-                            && app.cfg.set_free_position(&key, pos)
-                        {
+                        // Free icons dropped on the desktop keep the place where they landed.
+                        for k in &keys {
+                            if let Some(pos) = free_drop_cell(app, k, cx, cy)
+                                && app.cfg.set_free_position(k, pos)
+                            {
+                                moved_any = true;
+                            }
+                        }
+                        if moved_any {
                             effects.push(Effect::SaveConfig);
                             effects.push(Effect::RedrawFree);
                         }
-                    } else if app.cfg.move_item_to_desktop(&key) {
-                        // Dropped outside every fence: the icon becomes a free desktop icon
-                        // where it was dropped.
-                        if let Some(pos) = free_drop_cell(app, &key, cx, cy) {
-                            app.cfg.set_free_position(&key, pos);
+                    } else {
+                        // Dropped outside every fence: the icons become free desktop icons
+                        // where they were dropped.
+                        for k in &keys {
+                            if app.cfg.move_item_to_desktop(k) {
+                                moved_any = true;
+                                if let Some(pos) = free_drop_cell(app, k, cx, cy) {
+                                    app.cfg.set_free_position(k, pos);
+                                }
+                            }
                         }
-                        effects.push(Effect::SaveConfig);
-                        effects.push(Effect::SyncWindows);
+                        if moved_any {
+                            effects.push(Effect::SaveConfig);
+                            effects.push(Effect::SyncWindows);
+                        }
                     }
                 }
                 effects.push(Effect::HideGhost);
@@ -1724,6 +2017,10 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
     }
     let from = peek_alpha(app);
     app.peek = on;
+    if !on {
+        // Showing the fences again leaves solo mode; every fence returns.
+        app.solo = None;
+    }
     // The windows are shown or hidden by an effect after the state borrow is released, so
     // messages Windows delivers synchronously from ShowWindow cannot re-enter borrowed state.
     let handles: Vec<HWND> = app
@@ -1752,6 +2049,25 @@ pub(crate) fn apply_peek(app: &mut App, on: bool) -> Vec<Effect> {
     }
     sync_icons_visibility(app);
     effects
+}
+
+/// Show one fence alone, hiding every other fence and free icon; `None` shows everything.
+fn apply_solo(app: &mut App, target: Option<u64>) -> Vec<Effect> {
+    app.solo = target;
+    app.peek = false;
+    app.peek_fade = None;
+    let mut visible: Vec<(HWND, bool)> = app
+        .views
+        .iter()
+        .map(|(id, v)| (v.hwnd, target.is_none() || target == Some(*id)))
+        .filter(|(h, _)| !h.0.is_null())
+        .collect();
+    for v in app.free.values() {
+        if !v.hwnd.0.is_null() {
+            visible.push((v.hwnd, target.is_none()));
+        }
+    }
+    vec![Effect::SetVisible(visible)]
 }
 
 /// Advance the quick-hide fade; returns the effects for this frame (or the final hide).
@@ -1961,6 +2277,7 @@ fn teardown(app: &mut App) {
     if let Some(hook) = app.hook.take() {
         stop_mouse_hook(hook);
     }
+    app.shell_notify = None;
     // SAFETY: stops the timers this process started on its own window.
     let _ = unsafe { KillTimer(Some(app.top), TIMER_POLL) };
     let _ = unsafe { KillTimer(Some(app.top), TIMER_ANIM) };
@@ -2109,20 +2426,107 @@ pub fn set_tray_added(added: bool) {
     }
 }
 
-/// Register the global Ctrl+Alt+Space hotkey on the host window. If another program owns
+/// Register the configured show/hide hotkey on the host window. If another program owns
 /// the shortcut, the hotkey stays off; the tray and desktop menu items still work.
-pub fn register_hotkey(top: HWND) {
+pub fn register_hotkey(_top: HWND) {
+    let plan = try_with_app(|app| {
+        if app.hotkey {
+            // SAFETY: removes a hotkey this process registered.
+            let _ = unsafe { UnregisterHotKey(Some(app.top), HOTKEY_PEEK) };
+            app.hotkey = false;
+        }
+        let parsed = hotkey::parse(&app.cfg.hotkey)
+            .or_else(|| hotkey::parse(hotkey::DEFAULT))
+            .expect("the default hotkey always parses");
+        (app.top, parsed)
+    });
+    let Some((top, parsed)) = plan else {
+        return;
+    };
     // SAFETY: plain hotkey registration on our own host window.
     let ok = unsafe {
         RegisterHotKey(
             Some(top),
             HOTKEY_PEEK,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_SPACE.0 as u32,
+            parsed.mods | MOD_NOREPEAT,
+            parsed.vk,
         )
         .is_ok()
     };
     let _ = try_with_app(|app| app.hotkey = ok);
+}
+
+/// Move fences back onto a live monitor after resolution, monitor or work-area changes.
+/// Existing contract: fences whose title bar is still reachable stay where they are.
+pub(crate) fn rescue_fences(cfg: &mut Config, areas: &[Rect]) -> bool {
+    let look = cfg.look.clone();
+    let mut changed = false;
+    for f in &mut cfg.fences {
+        let dpi = win::dpi_for_point(f.x + f.width / 2, f.y + f.height / 2);
+        let m = Metrics::with_look(dpi as f32 / 96.0, &look);
+        let ph = m.panel_height(f);
+        let (nx, ny) = layout::rescue_position(f.x, f.y, f.width, ph, m.title_h, areas);
+        if (nx, ny) != (f.x, f.y) {
+            f.x = nx;
+            f.y = ny;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// React to a display, DPI or work-area change: rescale per-fence geometry with its monitor
+/// DPI, move unreachable fences onto a live work area and repaint every window.
+fn do_display_changed(queue: &mut VecDeque<Effect>) {
+    let areas = win::monitor_work_areas();
+    let effects = with_app(|app| {
+        app.work_areas = areas.clone();
+        let look = app.cfg.look.clone();
+        let mut changed = false;
+        let count = app.cfg.fences.len();
+        for i in 0..count {
+            let f = app.cfg.fences[i].clone();
+            let id = f.id;
+            let x = f.x;
+            let y = f.y;
+            let mut width = f.width;
+            let mut height = f.height;
+            let new_dpi = win::dpi_for_point(x + width / 2, y + height / 2);
+            if let Some(old_dpi) = app.fence_dpi.get(&id).copied()
+                && old_dpi != new_dpi
+            {
+                // Keep the screen position (it is relative to the monitor, not the origin);
+                // scale the size and let rescue_position pull the panel back on screen.
+                let ratio = new_dpi as f32 / old_dpi.max(48) as f32;
+                width = ((width as f32 * ratio).round() as i32).max(1);
+                height = ((height as f32 * ratio).round() as i32).max(1);
+            }
+            let m = Metrics::with_look(new_dpi as f32 / 96.0, &look);
+            let mut panel_h = m.panel_height(&f);
+            if f.collapsed {
+                panel_h = m.collapsed_h;
+            }
+            let (nx, ny) = layout::rescue_position(x, y, width, panel_h, m.title_h, &areas);
+            let fence = &mut app.cfg.fences[i];
+            if (nx, ny, width, height) != (fence.x, fence.y, fence.width, fence.height) {
+                fence.x = nx;
+                fence.y = ny;
+                fence.width = width;
+                fence.height = height;
+                changed = true;
+            }
+            app.fence_dpi.insert(id, new_dpi);
+        }
+        let mut effects = Vec::new();
+        if changed {
+            effects.push(Effect::SaveConfig);
+        }
+        paint::clear_backdrops();
+        effects.push(Effect::SyncWindows);
+        effects.push(Effect::RedrawAll);
+        effects
+    });
+    queue.extend(effects);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2203,16 +2607,48 @@ pub(crate) fn run_effects(effects: Vec<Effect>) {
             }
             Effect::FenceMenu { fence, item } => {
                 let (top, pos, built) = with_app(|app| {
+                    let selected_multi = item
+                        .as_ref()
+                        .is_some_and(|k| app.selected.contains(k) && app.selected.len() > 1);
+                    let items: Vec<String> = if item.is_some() {
+                        if selected_multi {
+                            let mut ordered = app.cfg.desktop_icons.clone();
+                            for f in &app.cfg.fences {
+                                ordered.extend(f.items.iter().cloned());
+                            }
+                            let mut out: Vec<String> = Vec::new();
+                            for k in ordered {
+                                if app.selected.contains(&k) && !out.contains(&k) {
+                                    out.push(k);
+                                }
+                            }
+                            if let Some(k) = &item
+                                && !out.contains(k)
+                            {
+                                out.push(k.clone());
+                            }
+                            out
+                        } else {
+                            item.clone().into_iter().collect()
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     let move_targets: Vec<(u64, String)> = app
                         .cfg
                         .fences
                         .iter()
-                        .filter(|f| f.id != fence && !f.locked)
+                        .filter(|f| {
+                            f.id != fence
+                                && !f.locked
+                                && !(!items.is_empty() && items.iter().all(|k| f.items.contains(k)))
+                        })
                         .map(|f| (f.id, f.title.clone()))
                         .collect();
                     app.menu_ctx = MenuCtx {
                         fence: Some(fence),
                         item: item.clone(),
+                        items,
                         move_targets,
                     };
                     (
@@ -2292,9 +2728,71 @@ pub(crate) fn run_effects(effects: Vec<Effect>) {
                     }
                 }
             }
+            Effect::SetVisible(items) => {
+                // SAFETY: visibility changes on our own fence and free-icon windows.
+                unsafe {
+                    for (h, show) in items {
+                        if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(h)).as_bool() {
+                            let _ = ShowWindow(h, if show { SW_SHOWNA } else { SW_HIDE });
+                        }
+                    }
+                }
+            }
             Effect::OpenSettings => do_open_settings(),
+            Effect::ApplyConfig(cfg) => {
+                with_app(|app| {
+                    app.cfg = *cfg;
+                    app.cfg.normalize_loaded();
+                    let areas = win::monitor_work_areas();
+                    rescue_fences(&mut app.cfg, &areas);
+                    for f in &app.cfg.fences {
+                        let dpi = win::dpi_for_point(f.x + f.width / 2, f.y + f.height / 2);
+                        app.fence_dpi.insert(f.id, dpi);
+                    }
+                    app.peek = false;
+                    app.peek_fade = None;
+                    app.solo = None;
+                    app.selected.clear();
+                    app.selection_anchor = None;
+                    app.collapse_anims.clear();
+                    for v in app.views.values_mut() {
+                        v.scroll = 0;
+                        v.hover = Hot::None;
+                        v.search.clear();
+                    }
+                    paint::clear_backdrops();
+                    sync_icons_visibility(app);
+                    update_mouse_hook(app);
+                });
+                let visible: Vec<(HWND, bool)> = with_app(|app| {
+                    app.views
+                        .values()
+                        .map(|v| v.hwnd)
+                        .chain(app.free.values().map(|v| v.hwnd))
+                        .filter(|h| !h.0.is_null())
+                        .map(|h| (h, true))
+                        .collect()
+                });
+                if !visible.is_empty() {
+                    queue.push_back(Effect::SetVisible(visible));
+                }
+                queue.push_back(Effect::SaveConfig);
+                queue.push_back(Effect::RegisterHotkey);
+                queue.push_back(Effect::SyncWindows);
+                queue.push_back(Effect::RedrawAll);
+            }
+            Effect::RegisterHotkey => register_hotkey(with_app(|app| app.top)),
+            Effect::DisplayChanged => do_display_changed(&mut queue),
             Effect::Exit => do_exit(),
         }
+    }
+}
+
+/// Start a fresh background check for a newer GitHub release (used by the settings button).
+pub(crate) fn start_update_check() {
+    crate::update::set_checking();
+    if let Some(top) = try_with_app(|app| app.top) {
+        crate::update::check_in_background(top, WM_UPDATE_STATUS);
     }
 }
 
@@ -2441,6 +2939,24 @@ fn do_show_ghost() {
 }
 
 fn do_sync_windows(queue: &mut VecDeque<Effect>) {
+    // Leave solo mode if its fence disappeared, so the other fences never stay hidden.
+    let unsolo: Vec<(HWND, bool)> = with_app(|app| {
+        if app.solo.is_some_and(|s| app.cfg.find(s).is_none()) {
+            app.solo = None;
+            app.views
+                .values()
+                .map(|v| v.hwnd)
+                .chain(app.free.values().map(|v| v.hwnd))
+                .filter(|h| !h.0.is_null())
+                .map(|h| (h, true))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    });
+    if !unsolo.is_empty() {
+        queue.push_back(Effect::SetVisible(unsolo));
+    }
     // Destroy windows whose fence disappeared.
     let stale: Vec<(u64, HWND)> = with_app(|app| {
         app.views
@@ -2461,10 +2977,11 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
             app.views.remove(&id);
             app.collapse_anims.remove(&id);
             app.z_order.retain(|x| *x != id);
+            app.fence_dpi.remove(&id);
         });
     }
     // Create windows for fences that do not have one yet.
-    let missing: Vec<(u64, i32, i32, i32, i32)> = with_app(|app| {
+    let missing: Vec<(u64, i32, i32, i32, i32, u32)> = with_app(|app| {
         let defview = app.layer.defview_window();
         app.cfg
             .fences
@@ -2474,12 +2991,18 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
                 let m = fence_metrics(&app.cfg, f);
                 let outer = m.outer_rect(f);
                 let (lx, ly) = win::screen_to_client(defview, outer.x, outer.y);
-                (f.id, lx, ly, outer.w, outer.h)
+                let dpi = win::dpi_for_point(f.x + f.width / 2, f.y + f.height / 2);
+                (f.id, lx, ly, outer.w, outer.h, dpi)
             })
             .collect()
     });
-    for (id, x, y, w, h) in missing {
-        let (hidden, parent) = with_app(|app| (app.peek, app.layer.defview_window()));
+    for (id, x, y, w, h, dpi) in missing {
+        let (hidden, parent) = with_app(|app| {
+            (
+                app.peek || app.solo.is_some_and(|s| s != id),
+                app.layer.defview_window(),
+            )
+        });
         // SAFETY: creates our layered fence as a child window of the desktop view.
         let created = unsafe {
             CreateWindowExW(
@@ -2509,10 +3032,11 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
                         hwnd,
                         scroll: 0,
                         hover: Hot::None,
-                        selected: None,
                         tracking: false,
+                        search: String::new(),
                     },
                 );
+                app.fence_dpi.insert(id, dpi);
                 app.z_order.retain(|x| *x != id);
                 app.z_order.push(id);
             });
@@ -2538,6 +3062,8 @@ fn do_sync_windows(queue: &mut VecDeque<Effect>) {
         queue.push_back(Effect::Redraw(id));
     }
     sync_free_windows(queue);
+    // Drop selected keys whose items no longer exist in any fence or on the desktop.
+    queue.extend(try_with_app(prune_selection).unwrap_or_default());
 }
 
 /// Create, destroy and repaint the windows of the free desktop icons.
@@ -2567,7 +3093,7 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
         let area = default_area(app);
         let m = area_metrics(&app.cfg, &area);
         let cells = free_cells(app);
-        let hidden = app.peek;
+        let hidden = app.peek || app.solo.is_some();
         let defview = app.layer.defview_window();
         app.cfg
             .desktop_icons
@@ -2628,7 +3154,6 @@ fn sync_free_windows(queue: &mut VecDeque<Effect>) {
                     FreeView {
                         hwnd,
                         hover: false,
-                        selected: false,
                         tracking: false,
                     },
                 );
@@ -2657,7 +3182,14 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
             let old: Vec<HWND> = with_app(|app| {
                 app.drag = Drag::None;
                 app.peek = false;
+                app.solo = None;
+                app.selected.clear();
+                app.selection_anchor = None;
                 app.icons_hidden = false;
+                app.fence_dpi.clear();
+                app.scan_dirty = true;
+                app.last_scan_ms = 0;
+                app.work_areas = win::monitor_work_areas();
                 desktop::clear_hidden_marker(&app.config_dir);
                 app.ghost = None;
                 let mut handles: Vec<HWND> = app.views.drain().map(|(_, v)| v.hwnd).collect();
@@ -2695,6 +3227,38 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
         return;
     }
 
+    // Catch display, work-area and DPI changes even if a broadcast message was missed.
+    let areas = win::monitor_work_areas();
+    let dpi_changed = try_with_app(|app| {
+        app.cfg.fences.iter().any(|f| {
+            app.fence_dpi.get(&f.id).is_some_and(|old| {
+                *old != win::dpi_for_point(f.x + f.width / 2, f.y + f.height / 2)
+            })
+        })
+    })
+    .unwrap_or(false);
+    if dpi_changed || with_app(|app| areas != app.work_areas) {
+        queue.push_back(Effect::DisplayChanged);
+    }
+
+    // Shell notifications ask for an immediate rescan; the timer is only a safety net.
+    let due = with_app(|app| {
+        let now = now_ms();
+        if app.scan_dirty
+            || app.last_scan_ms == 0
+            || now.saturating_sub(app.last_scan_ms) >= SCAN_FALLBACK_MS
+        {
+            app.scan_dirty = false;
+            app.last_scan_ms = now;
+            true
+        } else {
+            false
+        }
+    });
+    if !due {
+        return;
+    }
+
     // Pick up new or removed desktop items.
     let fresh = with_app(|app| {
         if app.scan_dirs.is_empty() {
@@ -2715,6 +3279,8 @@ fn do_poll(queue: &mut VecDeque<Effect>) {
         true
     });
     if changed {
+        let selection = try_with_app(prune_selection).unwrap_or_default();
+        queue.extend(selection);
         queue.push_back(Effect::SaveConfig);
         queue.push_back(Effect::SyncWindows);
     }
@@ -2788,6 +3354,16 @@ fn build_fence_menu(app: &App, fence_id: u64, item: Option<&str>) -> Option<HMEN
             menu,
             CMD_ROLL,
             if f.collapsed { "Unroll" } else { "Roll up" },
+            MF_STRING,
+        );
+        add_menu_item(
+            menu,
+            CMD_SOLO,
+            if app.solo == Some(fence_id) {
+                "Show all fences"
+            } else {
+                "Show only this fence"
+            },
             MF_STRING,
         );
         if let Ok(sub) = CreatePopupMenu() {
@@ -2880,13 +3456,16 @@ fn build_desktop_menu(app: &App) -> Option<HMENU> {
         add_menu_item(
             menu,
             CMD_PEEK,
-            if app.peek {
-                "Show fences (Ctrl+Alt+Space)"
+            &if app.peek {
+                format!("Show fences ({})", app.cfg.hotkey)
             } else {
-                "Quick-hide fences (Ctrl+Alt+Space)"
+                format!("Quick-hide fences ({})", app.cfg.hotkey)
             },
             MF_STRING,
         );
+        if app.solo.is_some() {
+            add_menu_item(menu, CMD_SOLO, "Show all fences", MF_STRING);
+        }
         let mut flags = MF_STRING;
         if app.cfg.hide_desktop_icons {
             flags |= MF_CHECKED;
@@ -2922,13 +3501,16 @@ fn build_tray_menu(app: &App) -> Option<HMENU> {
         add_menu_item(
             menu,
             CMD_PEEK,
-            if app.peek {
-                "Show fences (Ctrl+Alt+Space)"
+            &if app.peek {
+                format!("Show fences ({})", app.cfg.hotkey)
             } else {
-                "Quick-hide fences (Ctrl+Alt+Space)"
+                format!("Quick-hide fences ({})", app.cfg.hotkey)
             },
             MF_STRING,
         );
+        if app.solo.is_some() {
+            add_menu_item(menu, CMD_SOLO, "Show all fences", MF_STRING);
+        }
         add_menu_item(menu, CMD_AUTO_ORGANIZE, "Auto-organize icons", MF_STRING);
         add_menu_item(menu, CMD_NEW_FENCE, "New fence", MF_STRING);
         add_menu_item(menu, CMD_LOCK_ALL, "Lock all fences", MF_STRING);
@@ -3006,6 +3588,7 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
             // An explicit auto-organize brings back category fences the user removed.
             app.cfg.disabled_categories.clear();
             app.cfg.auto_organize(&app.items, &area, &m);
+            effects.extend(prune_selection(app));
             effects.push(Effect::SaveConfig);
             effects.push(Effect::SyncWindows);
         }
@@ -3017,6 +3600,13 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
         CMD_PEEK => {
             let want = !app.peek;
             effects.extend(apply_peek(app, want));
+        }
+        CMD_SOLO => {
+            let target = match ctx.fence {
+                Some(fid) if app.solo != Some(fid) => Some(fid),
+                _ => None,
+            };
+            effects.extend(apply_solo(app, target));
         }
         CMD_SETTINGS => effects.push(Effect::OpenSettings),
         CMD_OPEN_CONFIG => {
@@ -3050,10 +3640,8 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
                 if app.cfg.sort_fence_by(fid, &app.items, kind, false) {
                     effects.push(Effect::SaveConfig);
                 }
-                if let Some(v) = app.views.get_mut(&fid) {
-                    v.selected = None;
-                    v.scroll = 0;
-                }
+                app.reset_view(fid);
+                effects.extend(prune_selection(app));
                 effects.push(Effect::Redraw(fid));
             }
         }
@@ -3062,10 +3650,8 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
                 if let Some(f) = app.cfg.find_mut(fid) {
                     f.items.reverse();
                 }
-                if let Some(v) = app.views.get_mut(&fid) {
-                    v.selected = None;
-                    v.scroll = 0;
-                }
+                app.reset_view(fid);
+                effects.extend(prune_selection(app));
                 effects.push(Effect::SaveConfig);
                 effects.push(Effect::Redraw(fid));
             }
@@ -3096,6 +3682,7 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
                 let area = default_area(app);
                 let m = area_metrics(&app.cfg, &area);
                 if app.cfg.remove_fence(fid, &app.items, &area, &m) {
+                    effects.extend(prune_selection(app));
                     effects.push(Effect::SaveConfig);
                     effects.push(Effect::SyncWindows);
                 }
@@ -3132,11 +3719,21 @@ fn apply_cmd(app: &mut App, cmd: u32) -> Vec<Effect> {
         }
         c if c >= CMD_ITEM_MOVE_BASE => {
             let idx = (c - CMD_ITEM_MOVE_BASE) as usize;
-            if let (Some(key), Some((target, _))) = (ctx.item.clone(), ctx.move_targets.get(idx)) {
+            let keys: Vec<String> = if !ctx.items.is_empty() {
+                ctx.items.clone()
+            } else {
+                ctx.item.clone().into_iter().collect()
+            };
+            if let Some((target, _)) = ctx.move_targets.get(idx) {
                 let target = *target;
-                let moved = move_item_to_fence_end(app, &key, target)
-                    || app.cfg.move_item_from_desktop(&key, target, usize::MAX);
-                if moved {
+                let mut moved_any = false;
+                for key in keys {
+                    let moved = move_item_to_fence_end(app, &key, target)
+                        || app.cfg.move_item_from_desktop(&key, target, usize::MAX);
+                    moved_any |= moved;
+                }
+                if moved_any {
+                    app.selection_anchor = ctx.items.first().map(|k| (target, k.clone()));
                     effects.push(Effect::SaveConfig);
                     effects.push(Effect::SyncWindows);
                 }

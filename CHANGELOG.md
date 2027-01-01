@@ -4,6 +4,33 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2027.1.2] - 2027-01-01
+
+### Tilføjet
+
+- **Skærmændringer live**: RustFence lytter til ændringer i skærme, opløsning og arbejdsområde,
+  skalerer rammerne efter skærmens DPI og flytter rammer tilbage, hvis titellinjen ender uden
+  for skærmen.
+- **Eksport, import og backup**: indstillingerne kan eksportere og importere layoutet som JSON.
+  Ved hver gemning gemmes en kopi af den gamle config i `backups`-mappen (højst én i timen,
+  højst fem).
+- **Hurtigere opdatering af skrivebordet**: skrivebordsnotifikationer fra Windows udløser en
+  scanning med det samme; 15-sekunders scanningen er kun en sikkerhedsnet.
+- **Egne organiseringsregler**: knappen «Rules…» åbner en dialog, hvor du laver regler ud fra
+  rammenavn, filtyper, dele af navn eller sti og fil/undermappe. Regler vinder over de faste
+  kategorier, og ved auto-organisering opretter de selv rammen, hvis den mangler.
+- **Flervalg**: Ctrl+klik og Shift+klik vælger flere ikoner; træk eller «Move to» flytter hele
+  udvalget.
+- **Søgning i rammer**: skriv i en ramme for at finde ikoner. Match får en blå ring, Enter
+  hopper til næste match, Backspace sletter og Esc rydder.
+- **Tilpasselig genvej og solo-visning**: skift show/hide-genvejen i indstillingerne (standard
+  `Ctrl+Alt+Space`), og vælg «Show only this fence» i en rammes menu.
+- **Om RustFence og automatisk opdateringstjek**: versionsoplysninger og knappen «Check for
+  updates on GitHub» i indstillingerne. Ved opstart henter appen den seneste udgivelse fra
+  GitHub i baggrunden og viser «New version … is available on GitHub.», når der er en nyere
+  udgave; ellers «You have the newest version.». Fejler netværket, står der blot, at det ikke
+  kunne tjekkes.
+
 ## [2027.1.1] - 2027-01-01
 
 ### Tilføjet

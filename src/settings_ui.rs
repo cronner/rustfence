@@ -21,18 +21,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBS_DROPDOWNLIST, CBS_HASSTRINGS, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_KILLFOCUS,
     ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, LoadCursorW, LoadIconW, RegisterClassExW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_NCDESTROY, WM_SETFONT, WNDCLASS_STYLES,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LBS_NOTIFY, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW,
+    RegisterClassExW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow,
+    WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_NCDESTROY, WM_SETFONT, WNDCLASS_STYLES, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::app::{self, App, Effect};
+use crate::file_dialog;
 use crate::gpu;
+use crate::hotkey;
 use crate::layout::Metrics;
 use crate::model;
+use crate::rules_ui;
+use crate::update;
 use crate::win;
 
 const CLASS: PCWSTR = w!("RustFenceSettings");
@@ -76,6 +80,13 @@ const ID_PRESET_SOFT: i32 = 136;
 const ID_PRESET_BOLD: i32 = 137;
 const ID_USE_GPU: i32 = 138;
 const ID_CPU_COMBO: i32 = 139;
+const ID_HOTKEY_EDIT: i32 = 140;
+const ID_APPLY_HOTKEY: i32 = 141;
+const ID_EXPORT_LAYOUT: i32 = 142;
+const ID_IMPORT_LAYOUT: i32 = 143;
+const ID_RULES: i32 = 144;
+const ID_CHECK_UPDATES: i32 = 145;
+const ID_UPDATE_STATUS: i32 = 146;
 
 /// The colors offered in the color box: the model's palette plus the classic teal glass.
 fn color_choices() -> Vec<(&'static str, String)> {
@@ -199,6 +210,8 @@ struct Snapshot {
     border_color: String,
     use_gpu: bool,
     cpu_affinity: Option<u32>,
+    hotkey: String,
+    update_text: String,
 }
 
 fn register_class() {
@@ -300,7 +313,7 @@ pub fn open() {
     // whole window, so the bottom controls never end up off-screen.
     let s = (dpi as f32 / 96.0)
         .clamp(1.0, 4.0)
-        .min((center.h - 24).max(1) as f32 / 930.0)
+        .min((center.h - 24).max(1) as f32 / 1080.0)
         .min((center.w - 24).max(1) as f32 / 860.0)
         .max(0.6);
     let px = |v: f32| (v * s).round() as i32;
@@ -308,7 +321,7 @@ pub fn open() {
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let ex_style = WS_EX_APPWINDOW;
     let client_w = px(860.0);
-    let client_h = px(930.0);
+    let client_h = px(1080.0);
     // SAFETY: all handles created below belong to the window and are released with it.
     unsafe {
         let mut rc = RECT {
@@ -412,12 +425,16 @@ impl Ctl {
     }
 
     fn label(&self, text: &str, r: (i32, i32, i32, i32)) {
+        self.label_id(0, text, r);
+    }
+
+    fn label_id(&self, id: i32, text: &str, r: (i32, i32, i32, i32)) {
         self.add(
             w!("STATIC"),
             text,
             WS_CHILD | WS_VISIBLE,
             WINDOW_EX_STYLE(0),
-            0,
+            id,
             r,
         );
     }
@@ -729,7 +746,7 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
     );
 
     // Bottom: desktop options.
-    c.group("Desktop", (px(12.0), px(648.0), px(836.0), px(124.0)));
+    c.group("Desktop", (px(12.0), px(648.0), px(836.0), px(188.0)));
     c.checkbox(
         ID_HIDE_ICONS,
         "Hide the Windows desktop icons while RustFence runs",
@@ -746,22 +763,52 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
         (px(26.0), px(722.0), px(166.0), px(28.0)),
     );
     c.button(
+        ID_RULES,
+        "Rules…",
+        (px(200.0), px(722.0), px(110.0), px(28.0)),
+    );
+    c.button(
         ID_OPEN_FOLDER,
         "Open settings folder",
-        (px(200.0), px(722.0), px(150.0), px(28.0)),
+        (px(318.0), px(722.0), px(150.0), px(28.0)),
     );
     c.button(
         ID_CLOSE,
         "Close",
         (px(748.0), px(722.0), px(90.0), px(28.0)),
     );
+    c.label("Hotkey:", (px(26.0), px(766.0), px(54.0), px(20.0)));
+    c.edit(ID_HOTKEY_EDIT, (px(84.0), px(761.0), px(140.0), px(25.0)));
+    c.button(
+        ID_APPLY_HOTKEY,
+        "Apply",
+        (px(232.0), px(759.0), px(64.0), px(28.0)),
+    );
+    c.label(
+        "Examples: Ctrl+Alt+Space, Ctrl+Shift+F9",
+        (px(310.0), px(766.0), px(300.0), px(20.0)),
+    );
+    c.button(
+        ID_EXPORT_LAYOUT,
+        "Export layout…",
+        (px(26.0), px(796.0), px(130.0), px(28.0)),
+    );
+    c.button(
+        ID_IMPORT_LAYOUT,
+        "Import layout…",
+        (px(162.0), px(796.0), px(130.0), px(28.0)),
+    );
+    c.label(
+        "Automatic backups are kept in the backups folder.",
+        (px(306.0), px(801.0), px(360.0), px(20.0)),
+    );
 
     // Bottom: performance options (off by default).
-    c.group("Performance", (px(12.0), px(782.0), px(836.0), px(104.0)));
+    c.group("Performance", (px(12.0), px(846.0), px(836.0), px(104.0)));
     c.checkbox(
         ID_USE_GPU,
         "Use the GPU for the panel backdrop and shadow (falls back to CPU)",
-        (px(26.0), px(808.0), px(560.0), px(22.0)),
+        (px(26.0), px(872.0), px(560.0), px(22.0)),
     );
     if !gpu::probe()
         && let Some(box_hwnd) = ctl(hwnd, ID_USE_GPU)
@@ -776,8 +823,8 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
             let _ = EnableWindow(box_hwnd, false);
         }
     }
-    c.label("CPU:", (px(26.0), px(843.0), px(34.0), px(20.0)));
-    c.combobox(ID_CPU_COMBO, (px(64.0), px(839.0), px(140.0), px(240.0)));
+    c.label("CPU:", (px(26.0), px(907.0), px(34.0), px(20.0)));
+    c.combobox(ID_CPU_COMBO, (px(64.0), px(903.0), px(140.0), px(240.0)));
     if let Some(combo) = ctl(hwnd, ID_CPU_COMBO) {
         combo_add(combo, "All CPUs");
         for i in 0..win::logical_cpu_count().min(64) {
@@ -786,16 +833,27 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
     }
     c.label(
         "All CPUs uses every logical processor. Applies at once.",
-        (px(216.0), px(843.0), px(420.0), px(20.0)),
+        (px(216.0), px(907.0), px(420.0), px(20.0)),
     );
 
+    // About: version and a manual update check on GitHub.
+    c.group(
+        "About RustFence",
+        (px(12.0), px(960.0), px(836.0), px(96.0)),
+    );
     c.label(
-        concat!(
-            "RustFence ",
-            env!("CARGO_PKG_VERSION"),
-            " — changes are saved automatically"
-        ),
-        (px(14.0), px(900.0), px(500.0), px(18.0)),
+        concat!("RustFence ", env!("CARGO_PKG_VERSION")),
+        (px(26.0), px(987.0), px(240.0), px(20.0)),
+    );
+    c.button(
+        ID_CHECK_UPDATES,
+        "Check for updates on GitHub",
+        (px(266.0), px(982.0), px(200.0), px(28.0)),
+    );
+    c.label_id(
+        ID_UPDATE_STATUS,
+        &update::status_text(),
+        (px(478.0), px(987.0), px(356.0), px(20.0)),
     );
 }
 
@@ -864,6 +922,28 @@ fn build_snapshot(app: &App, wanted: Option<u64>) -> Snapshot {
         border_color: look.border_color.clone(),
         use_gpu: app.cfg.use_gpu,
         cpu_affinity: app.cfg.cpu_affinity,
+        hotkey: app.cfg.hotkey.clone(),
+        update_text: update::status_text(),
+    }
+}
+
+/// Show a short message box that belongs to the settings window.
+fn message(hwnd: HWND, text: &str, warning: bool) {
+    let title = win::wide("RustFence");
+    let body = win::wide(text);
+    let icon = if warning {
+        MB_ICONWARNING
+    } else {
+        MB_ICONINFORMATION
+    };
+    // SAFETY: modal message box with handles that live for the call.
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            windows::core::PCWSTR(body.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            MB_OK | icon,
+        );
     }
 }
 
@@ -913,6 +993,11 @@ fn focus_name_edit(hwnd: HWND) {
 }
 
 /// Fill every control from the app state: fences list, selected fence, icons and options.
+/// Update only the About status line, without rebuilding the other fields.
+pub fn refresh_update_status(hwnd: HWND) {
+    set_text(hwnd, ID_UPDATE_STATUS, &update::status_text());
+}
+
 pub fn refresh(hwnd: HWND) {
     let wanted = STATE.with(|s| s.borrow().fence);
     let Some(snap) = app::try_with_app(|app| build_snapshot(app, wanted)) else {
@@ -1098,6 +1183,8 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
     }
     set_text(hwnd, ID_TITLE_COLOR, &snap.title_color);
     set_text(hwnd, ID_BORDER_COLOR, &snap.border_color);
+    set_text(hwnd, ID_HOTKEY_EDIT, &snap.hotkey);
+    set_text(hwnd, ID_UPDATE_STATUS, &snap.update_text);
     for (id, idx) in [
         (
             ID_SHADOW_STRENGTH,
@@ -1583,6 +1670,76 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
             .unwrap_or_default();
             app::run_effects(effects);
             refresh(hwnd);
+        }
+        ID_APPLY_HOTKEY if code == BN_CLICKED => {
+            let text = text_of(hwnd, ID_HOTKEY_EDIT);
+            if let Some(canon) = hotkey::canonical(&text) {
+                let effects = app::try_with_app(|app| {
+                    if app.cfg.hotkey == canon {
+                        return Vec::new();
+                    }
+                    app.cfg.hotkey = canon;
+                    vec![Effect::SaveConfig, Effect::RegisterHotkey]
+                })
+                .unwrap_or_default();
+                app::run_effects(effects);
+                let ok = app::try_with_app(|app| app.hotkey).unwrap_or(false);
+                if !ok {
+                    message(
+                        hwnd,
+                        "Windows could not register this hotkey. Another program may already use it. The tray and desktop menus still work.",
+                        true,
+                    );
+                }
+                refresh(hwnd);
+            } else {
+                message(
+                    hwnd,
+                    "Unknown hotkey. Use Ctrl, Alt, Shift and a letter, number or F-key, for example Ctrl+Alt+Space.",
+                    true,
+                );
+                refresh(hwnd);
+            }
+        }
+        ID_EXPORT_LAYOUT if code == BN_CLICKED => {
+            let plan = app::try_with_app(|app| (app.config_dir.clone(), app.cfg.clone()));
+            if let Some((dir, cfg)) = plan
+                && let Some(path) = file_dialog::save_json(
+                    hwnd,
+                    "Export RustFence layout",
+                    "rustfence-layout.json",
+                    Some(&dir),
+                )
+            {
+                match model::write_config_file(&path, &cfg) {
+                    Ok(()) => message(
+                        hwnd,
+                        &format!("Layout exported to {}", path.display()),
+                        false,
+                    ),
+                    Err(e) => message(hwnd, &format!("Could not export layout: {e}"), true),
+                }
+            }
+        }
+        ID_IMPORT_LAYOUT if code == BN_CLICKED => {
+            if let Some(path) = file_dialog::open_json(hwnd, "Import RustFence layout", None) {
+                match model::import_config(&path) {
+                    Ok(cfg) => {
+                        app::run_effects(vec![Effect::ApplyConfig(Box::new(cfg))]);
+                        refresh(hwnd);
+                        message(hwnd, "Layout imported.", false);
+                    }
+                    Err(e) => message(hwnd, &format!("Could not import layout: {e}"), true),
+                }
+            }
+        }
+        ID_RULES if code == BN_CLICKED => rules_ui::open(hwnd),
+        ID_CHECK_UPDATES if code == BN_CLICKED => {
+            app::start_update_check();
+            refresh_update_status(hwnd);
+            app::run_effects(vec![Effect::OpenPath(
+                "https://github.com/cronner/rustfence/releases/latest".to_string(),
+            )]);
         }
         ID_OPEN_FOLDER if code == BN_CLICKED => {
             let effects = app::try_with_app(|app| {

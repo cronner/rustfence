@@ -39,9 +39,19 @@ Grupperne i vinduet:
 - **Appearance**: fælles udseende — panel-gennemsigtighed, hjørner, ikonstørrelse (32–64 px),
   titel- og etiketstørrelse, centreret eller venstrejusteret titel, skygge og glas-glans med
   styrke, farve på titel og kant, ikonetiketter til eller fra samt temaerne Default, Soft og Bold.
-- **Desktop**: skjul Explorer-ikonerne, dobbeltklik for at skjule/vise, auto-organisér og åbn
-  indstillingsmappen.
+- **Desktop**: skjul Explorer-ikonerne, dobbeltklik for at skjule/vise, auto-organisér, egne
+  regler («Rules…»), skift hotkey, eksportér/importér layout og åbn indstillingsmappen.
 - **Performance**: «Use the GPU» og «CPU». Se «Performance: GPU og CPU» nedenfor.
+- **About RustFence**: viser versionen, den automatiske opdateringsstatus og knappen «Check for
+  updates on GitHub», som starter et nyt tjek og åbner
+  `https://github.com/cronner/rustfence/releases/latest`.
+
+Ved opstart henter `src/update.rs` den seneste udgivelse fra
+`https://api.github.com/repos/cronner/rustfence/releases/latest` i en baggrundstråd med WinHTTP
+(korte timeouts: 3–5 sekunder pr. trin). Er `tag_name` nyere end programmets version, viser indstillingsvinduet
+«New version … is available on GitHub.»; ellers vises «You have the newest version.». Kan den
+ikke komme på nettet, står der «Could not check for updates.», og resten af appen er uændret.
+Resultatet gemmes ikke i config og giver ingen dialoger.
 
 Config ligger i `%APPDATA%\RustFence\config.json`. Brug `--config <sti>` for en anden fil.
 Filen er JSON. Filer fra ældre versioner kan mangle felter; de får en standardværdi, når de
@@ -56,8 +66,25 @@ læses.
 - `hide_desktop_icons` (`true`) og `double_click_peek` (`true`): de to skrivebordsvalg.
 - `use_gpu` (`false`) og `cpu_affinity` (`null`): performance-valgene; se «Performance: GPU og CPU».
 - `opacity` (`null`) og `look`: fælles gennemsigtighed og udseende.
-- `desktop_icons` (`[]`), `free_positions` (`{}`), `disabled_categories` (`[]`) og `next_id` (`1`):
-  frie ikoner, deres celleplaceringer, fjernede auto-kategorier og næste ramme-id.
+- `desktop_icons` (`[]`), `free_positions` (`{}`), `disabled_categories` (`[]`), `next_id`
+  (`1`), `hotkey` (`"Ctrl+Alt+Space"`) og `rules` (`[]`): frie ikoner, deres celleplaceringer,
+  fjernede auto-kategorier, næste ramme-id, den globale show/hide-genvej og egne
+  organiseringsregler.
+
+Hver regel i `rules` har `id`, `fence` (rammens titel), `extensions` (liste uden punktum),
+`name_contains`, `path_contains` og `kind` (`"any"`, `"files"` eller `"folders"`, standard
+`any`). En regel matcher, når alle udfyldte betingelser passer. Regler vinder over de faste
+kategorier under auto-organisering og når nye ikoner dukker op. Ved auto-organisering oprettes
+en manglende ramme med `auto_category: "rule:<id>"`; et nyt ikon, der matcher en regel, går
+straks til reglens ramme, hvis den findes. Sletter brugeren den regel-ejede ramme, slettes
+reglen også.
+Genvejen (`hotkey`) skrives fx `Ctrl+Alt+Space` eller `Ctrl+Shift+F9` og registreres på ny,
+når du trykker «Apply». Kan Windows ikke registrere den, står den slået fra, og menuerne virker
+stadig.
+
+Ved hver gemning kopieres den gamle `config.json` til `backups/config-<unix-tid>.json`, højst
+én gang i timen og højst fem filer. Eksport/import i indstillingerne bruger JSON i samme
+format; import normaliserer filen og flytter rammer ind på de nuværende skærme.
 
 Felter i `look` (standard i parentes): `corner_radius` (`12`; 0–28), `shadow` (`true`), `sheen`
 (`true`), `icon_size` (`48`; 24–96), `title_scale` (`100`; 70–160), `label_scale` (`100`;
@@ -121,6 +148,23 @@ Ikoner indlæses i baggrunden og gemmes i en lokal ikon-cache, så store rammer 
 samme. Rulning genbruger baggrunden fra cachen og tegner kun titel, celler og rullepind på ny.
 Klap sammen, udfold og quick-hide har en kort animation.
 
+## Skærmændringer, søgning og udvalg
+
+RustFence lytter til `WM_DISPLAYCHANGE` og `WM_SETTINGCHANGE` (arbejdsområde) og sammenligner
+desuden skærmenes arbejdsområder med jævne mellemrum. Ved en ændring skaleres hver rammes
+geometri efter dens skærms DPI-forhold, og `layout::rescue_position` flytter rammer, hvis
+titellinje ikke længere er synlig, ind på nærmeste skærm.
+
+Skrivebordsændringer kommer fra `SHChangeNotifyRegister` (se `src/notify.rs`), så en ny eller
+slettet fil opdages med det samme. En 15-sekunders scanning er kun en sikkerhedsnet.
+
+Et klik på en ramme giver den tastaturfokus. Mens fokus er der, filtrerer indtastede tegn
+ikonerne: match får en blå ring, og en lille bjælke viser antallet. Backspace sletter et tegn,
+Enter hopper til næste match, og Esc rydder søgningen.
+
+Ctrl+klik føjer ikoner til udvalget, Shift+klik vælger et interval, og et træk i et valgt ikon
+flytter hele udvalget. Højreklik på et valgt ikon lader «Move to» flytte alle valgte ikoner.
+
 ## Teknisk opbygning
 
 - Ren Rust (edition 2024) på Windows 10/11, 64-bit. Ingen WebView2 og ingen C/C++-afhængigheder.
@@ -136,7 +180,10 @@ Klap sammen, udfold og quick-hide har en kort animation.
   skrives via en midlertidig fil og omdøbes, så en afbrudt skrivning ikke ødelægger den.
 - Vigtige kildefiler: `src/main.rs` (opstart og flag), `src/app.rs` (vinduer og hændelser),
   `src/paint.rs` (tegning), `src/gpu.rs` (GPU-baggrund), `src/icons.rs` (ikoner og cache),
-  `src/model.rs` (config og data), `src/settings_ui.rs` (indstillinger), `src/commands.rs`
+  `src/model.rs` (config og data), `src/rules.rs` (regler for auto-organisering),
+  `src/hotkey.rs` (genvejsparsing), `src/notify.rs` (skrivebordsnotifikationer),
+  `src/file_dialog.rs` (åbn/gem-dialoger), `src/update.rs` (opdateringstjek),
+  `src/settings_ui.rs` (indstillinger), `src/rules_ui.rs` (regel-dialog), `src/commands.rs`
   (CLI/MCP-kommandoer).
 
 ## Byg fra kilde

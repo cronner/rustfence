@@ -6,7 +6,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey;
 use crate::layout::{Metrics, Rect};
+use crate::rules::Rule;
 
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -443,6 +445,22 @@ pub struct Config {
     pub look: Look,
     #[serde(default)]
     pub next_id: u64,
+    /// Global show/hide hotkey as text, for example `Ctrl+Alt+Space`.
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    /// User rules that send matching desktop items into named fences.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default = "default_next_rule_id")]
+    pub next_rule_id: u64,
+}
+
+fn default_hotkey() -> String {
+    hotkey::DEFAULT.to_string()
+}
+
+fn default_next_rule_id() -> u64 {
+    1
 }
 
 impl Default for Config {
@@ -460,6 +478,9 @@ impl Default for Config {
             opacity: None,
             look: Look::default(),
             next_id: 1,
+            hotkey: default_hotkey(),
+            rules: Vec::new(),
+            next_rule_id: 1,
         }
     }
 }
@@ -468,7 +489,7 @@ pub fn load_config(path: &Path) -> Config {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Config::default();
     };
-    match serde_json::from_str::<Config>(strip_bom(&text)) {
+    match parse_config(&text) {
         Ok(cfg) => cfg,
         Err(_) => {
             // Keep the unreadable file for the user instead of overwriting it silently.
@@ -485,7 +506,7 @@ pub fn load_config_readonly(path: &Path) -> Config {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Config::default();
     };
-    serde_json::from_str::<Config>(strip_bom(&text)).unwrap_or_default()
+    parse_config(&text).unwrap_or_default()
 }
 
 /// Text editors such as Notepad can save JSON with a UTF-8 byte-order mark. Ignore it.
@@ -493,7 +514,81 @@ fn strip_bom(text: &str) -> &str {
     text.trim_start_matches('\u{feff}')
 }
 
-pub fn save_config(path: &Path, cfg: &Config) -> std::io::Result<()> {
+/// Parse config text, normalise old or hand-edited values and return a ready config.
+pub fn parse_config(text: &str) -> Result<Config, String> {
+    let mut cfg: Config =
+        serde_json::from_str(strip_bom(text)).map_err(|e| format!("invalid config: {e}"))?;
+    cfg.normalize_loaded();
+    Ok(cfg)
+}
+
+/// Read an exported layout/config file for import.
+pub fn import_config(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_config(&text)
+}
+
+/// Folder with rolling automatic backups of the config file.
+pub fn backups_dir(path: &Path) -> std::path::PathBuf {
+    path.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups")
+}
+
+const BACKUP_KEEP: usize = 5;
+const BACKUP_INTERVAL_SECS: u64 = 3600;
+
+/// Copy the existing config to the backups folder at most once per hour, keeping 5 copies.
+fn maybe_backup_config(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let dir = backups_dir(path);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut backups: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.starts_with("config-") || p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let stamp = name
+            .trim_start_matches("config-")
+            .trim_end_matches(".json")
+            .parse::<u64>()
+            .unwrap_or(0);
+        backups.push((stamp, p));
+    }
+    backups.sort_by_key(|(stamp, _)| *stamp);
+    if let Some((newest, _)) = backups.last()
+        && now.saturating_sub(*newest) < BACKUP_INTERVAL_SECS
+    {
+        return;
+    }
+    let target = dir.join(format!("config-{now}.json"));
+    if std::fs::copy(path, &target).is_err() {
+        return;
+    }
+    backups.push((now, target));
+    backups.sort_by_key(|(stamp, _)| *stamp);
+    while backups.len() > BACKUP_KEEP {
+        let (_, old) = backups.remove(0);
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// Write config JSON to any path atomically, without creating automatic backups.
+pub fn write_config_file(path: &Path, cfg: &Config) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -502,6 +597,12 @@ pub fn save_config(path: &Path, cfg: &Config) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Save the live config. The old file is copied to the backups folder first (at most hourly).
+pub fn save_config(path: &Path, cfg: &Config) -> std::io::Result<()> {
+    maybe_backup_config(path);
+    write_config_file(path, cfg)
 }
 
 /// Width and height that fit `n` icons comfortably, capped to the work area.
@@ -601,6 +702,40 @@ impl Config {
         id
     }
 
+    pub fn allocate_rule_id(&mut self) -> u64 {
+        let max_existing = self.rules.iter().map(|r| r.id).max().unwrap_or(0);
+        let id = self.next_rule_id.max(max_existing + 1).max(1);
+        self.next_rule_id = id + 1;
+        id
+    }
+
+    /// Repair values from old or hand-edited configs: valid hotkey, normalised rules and IDs.
+    pub fn normalize_loaded(&mut self) {
+        if self.version == 0 {
+            self.version = CONFIG_VERSION;
+        }
+        self.hotkey =
+            hotkey::canonical(&self.hotkey).unwrap_or_else(|| hotkey::DEFAULT.to_string());
+        let mut used: HashSet<u64> = HashSet::new();
+        let mut next = self.next_rule_id.max(1);
+        let mut max = 0u64;
+        for r in &mut self.rules {
+            r.normalize();
+            if r.id == 0 || !used.insert(r.id) {
+                let id = next.max(max + 1).max(1);
+                r.id = id;
+                next = id + 1;
+                used.insert(id);
+            }
+            max = max.max(r.id);
+        }
+        self.next_rule_id = next.max(max + 1);
+        let max_fence = self.fences.iter().map(|f| f.id).max().unwrap_or(0);
+        if self.next_id <= max_fence {
+            self.next_id = max_fence + 1;
+        }
+    }
+
     /// Panel opacity for a fence color: the user's override, clamped so a fence never becomes
     /// invisible, or the color's own alpha.
     pub fn panel_opacity(&self, color: &str) -> u8 {
@@ -683,10 +818,32 @@ impl Config {
             if seen.contains(&item.key) {
                 continue;
             }
-            let target = self
-                .fences
-                .iter()
-                .position(|f| f.auto_category.as_deref() == Some(item.category))
+            let mut target = None;
+            for rule in &self.rules {
+                if !rule.matches(item) {
+                    continue;
+                }
+                let marker = format!("rule:{}", rule.id);
+                if let Some(idx) = self
+                    .fences
+                    .iter()
+                    .position(|f| f.auto_category.as_deref() == Some(marker.as_str()))
+                    .or_else(|| {
+                        self.fences
+                            .iter()
+                            .position(|f| f.title.eq_ignore_ascii_case(rule.fence.trim()))
+                    })
+                {
+                    target = Some(idx);
+                    break;
+                }
+            }
+            let target = target
+                .or_else(|| {
+                    self.fences
+                        .iter()
+                        .position(|f| f.auto_category.as_deref() == Some(item.category))
+                })
                 .or_else(|| {
                     self.fences
                         .iter()
@@ -703,8 +860,9 @@ impl Config {
         changed
     }
 
-    /// Redistribute items into the category fences and refit their sizes.
-    /// Items that sit in custom fences (no auto category) stay where the user put them.
+    /// Redistribute items into rule fences and category fences and refit their sizes.
+    /// Rules win over categories. Items in custom fences stay where the user put them unless
+    /// a rule claims them; a custom fence named by a rule receives the matching items.
     pub fn auto_organize(&mut self, items: &[DesktopItem], area: &Rect, m: &Metrics) -> bool {
         let known: HashSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
         let mut changed = false;
@@ -718,10 +876,66 @@ impl Config {
             }
         }
         if !self.desktop_icons.is_empty() || !self.free_positions.is_empty() {
-            // Auto-organize takes the free desktop icons into the category fences.
+            // Auto-organize takes the free desktop icons into the fences.
             self.desktop_icons.clear();
             self.free_positions.clear();
             changed = true;
+        }
+
+        // First assign items to rules, in rule order. A missing target fence is created.
+        let rules = self.rules.clone();
+        let mut rule_assigned: HashSet<String> = HashSet::new();
+        let mut rule_fence_keys: HashMap<u64, Vec<String>> = HashMap::new();
+        for rule in &rules {
+            let title = rule.fence.trim();
+            if title.is_empty() {
+                continue;
+            }
+            let marker = format!("rule:{}", rule.id);
+            let target_idx = self
+                .fences
+                .iter()
+                .position(|f| f.auto_category.as_deref() == Some(marker.as_str()))
+                .or_else(|| {
+                    self.fences
+                        .iter()
+                        .position(|f| f.title.eq_ignore_ascii_case(title))
+                });
+            let idx = match target_idx {
+                Some(idx) => idx,
+                None => {
+                    let (w, h) = fit_size_for_count(0, m, area);
+                    let (x, y) = place_new_fence(&self.fences, area, w, h, m);
+                    let id = self.allocate_id();
+                    let mut f = Fence::new_empty(id, title, x, y, w, h, category_color("other"));
+                    f.auto_category = Some(marker);
+                    self.fences.push(f);
+                    changed = true;
+                    self.fences.len() - 1
+                }
+            };
+            let target_id = self.fences[idx].id;
+            let entry = rule_fence_keys.entry(target_id).or_default();
+            for item in items {
+                if rule.matches(item)
+                    && !rule_assigned.contains(&item.key)
+                    && !entry.contains(&item.key)
+                {
+                    rule_assigned.insert(item.key.clone());
+                    entry.push(item.key.clone());
+                }
+            }
+        }
+
+        // Rule matches win over old fence membership; custom items not claimed stay put.
+        if !rule_assigned.is_empty() {
+            for f in &mut self.fences {
+                let before = f.items.len();
+                f.items.retain(|k| !rule_assigned.contains(k));
+                if f.items.len() != before {
+                    changed = true;
+                }
+            }
         }
         let custom_keys: HashSet<String> = self
             .fences
@@ -744,26 +958,31 @@ impl Config {
                                 .iter()
                                 .any(|c| c.as_str() == i.category)))
                         && !custom_keys.contains(&i.key)
+                        && !rule_assigned.contains(&i.key)
                 })
                 .collect();
-            let exists = self
-                .fences
-                .iter()
-                .any(|f| f.auto_category.as_deref() == Some(cat));
-            if members.is_empty() && !exists {
-                continue;
-            }
             members.sort_by(|a, b| cmp_item_refs(a, b));
             let keys: Vec<String> = members.iter().map(|i| i.key.clone()).collect();
-            let (w, h) = fit_size_for_count(keys.len(), m, area);
-            if let Some(idx) = self
+            let exists_idx = self
                 .fences
                 .iter()
-                .position(|f| f.auto_category.as_deref() == Some(cat))
-            {
+                .position(|f| f.auto_category.as_deref() == Some(cat));
+            if keys.is_empty() && exists_idx.is_none() {
+                continue;
+            }
+            if let Some(idx) = exists_idx {
+                let fid = self.fences[idx].id;
+                let rule_keys = rule_fence_keys.remove(&fid).unwrap_or_default();
+                let mut combined = rule_keys;
+                for k in keys {
+                    if !combined.contains(&k) {
+                        combined.push(k);
+                    }
+                }
+                let (w, h) = fit_size_for_count(combined.len(), m, area);
                 let f = &mut self.fences[idx];
-                if f.items != keys {
-                    f.items = keys;
+                if f.items != combined {
+                    f.items = combined;
                     changed = true;
                 }
                 if f.width != w || f.height != h {
@@ -772,6 +991,7 @@ impl Config {
                     changed = true;
                 }
             } else {
+                let (w, h) = fit_size_for_count(keys.len(), m, area);
                 let (x, y) = place_new_fence(&self.fences, area, w, h, m);
                 let id = self.allocate_id();
                 let mut f =
@@ -780,6 +1000,39 @@ impl Config {
                 f.items = keys;
                 self.fences.push(f);
                 changed = true;
+            }
+        }
+
+        // Rule-created fences (and custom fences named by a rule) get their rule items.
+        let remaining: Vec<(u64, Vec<String>)> = rule_fence_keys.into_iter().collect();
+        for (fid, keys) in remaining {
+            let Some(idx) = self.fences.iter().position(|f| f.id == fid) else {
+                continue;
+            };
+            if self.fences[idx].auto_category.is_none() {
+                let mut next_items = self.fences[idx].items.clone();
+                for k in keys {
+                    if !next_items.contains(&k) {
+                        next_items.push(k);
+                    }
+                }
+                if self.fences[idx].items != next_items {
+                    self.fences[idx].items = next_items;
+                    changed = true;
+                }
+            } else {
+                let len = keys.len();
+                let f = &mut self.fences[idx];
+                if f.items != keys {
+                    f.items = keys;
+                    changed = true;
+                }
+                let (w, h) = fit_size_for_count(len, m, area);
+                if f.width != w || f.height != h {
+                    f.width = w;
+                    f.height = h;
+                    changed = true;
+                }
             }
         }
         // Pick up items that were released by removed or disabled category fences.
@@ -800,10 +1053,18 @@ impl Config {
         };
         let removed = self.fences.remove(pos);
         if let Some(cat) = removed.auto_category {
-            if !self.disabled_categories.contains(&cat) {
-                self.disabled_categories.push(cat);
+            if let Some(rid) = cat
+                .strip_prefix("rule:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                self.rules.retain(|r| r.id != rid);
+                self.sync_items(items);
+            } else {
+                if !self.disabled_categories.contains(&cat) {
+                    self.disabled_categories.push(cat);
+                }
+                self.auto_organize(items, area, m);
             }
-            self.auto_organize(items, area, m);
         } else {
             // A custom fence releases its icons back to the desktop.
             for key in removed.items {
@@ -963,6 +1224,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::RuleKind;
 
     fn item(path: &str, name: &str, is_dir: bool) -> DesktopItem {
         DesktopItem {
@@ -1259,6 +1521,48 @@ mod tests {
     }
 
     #[test]
+    fn rules_create_their_fence_win_over_categories_and_remove_with_it() {
+        let m = Metrics::new(1.0);
+        let mut cfg = Config::default();
+        let items = item_set();
+        cfg.ensure_initialized(&items, &area(), &m);
+        let rule_id = cfg.allocate_rule_id();
+        cfg.rules.push(Rule {
+            id: rule_id,
+            fence: "Browsers".to_string(),
+            extensions: Vec::new(),
+            name_contains: "Browser".to_string(),
+            path_contains: String::new(),
+            kind: RuleKind::Any,
+        });
+        cfg.normalize_loaded();
+        assert!(cfg.auto_organize(&items, &area(), &m));
+        let browsers = cfg.fences.iter().find(|f| f.title == "Browsers").unwrap();
+        let fid = browsers.id;
+        assert_eq!(browsers.auto_category, Some(format!("rule:{rule_id}")));
+        assert_eq!(browsers.items, vec!["/d/Browser.lnk".to_string()]);
+        let shortcuts = cfg
+            .fences
+            .iter()
+            .find(|f| f.auto_category.as_deref() == Some("shortcuts"))
+            .unwrap();
+        assert_eq!(shortcuts.items, vec!["/d/Editor.lnk".to_string()]);
+        // A new matching item goes into the existing rule fence at once.
+        let mut more = items.clone();
+        more.push(item("/d/Browser 2.lnk", "Browser 2", false));
+        assert!(cfg.sync_items(&more));
+        assert!(
+            cfg.find(fid)
+                .unwrap()
+                .items
+                .contains(&"/d/Browser 2.lnk".to_string())
+        );
+        // Removing the rule-owned fence removes the rule as well.
+        assert!(cfg.remove_fence(fid, &more, &area(), &m));
+        assert!(cfg.rules.is_empty());
+    }
+
+    #[test]
     fn removed_auto_fence_stays_removed_until_explicit_auto_organize() {
         let m = Metrics::new(1.0);
         let mut cfg = Config::default();
@@ -1504,6 +1808,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.fences
             .push(Fence::new_empty(1, "Bom", 10, 20, 300, 200, "blue"));
+        // Loading normalises next_id so the next fence never reuses id 1.
+        cfg.next_id = 2;
         let text = format!("\u{feff}{}\n", serde_json::to_string(&cfg).unwrap());
         std::fs::write(&path, text).unwrap();
         assert_eq!(load_config(&path), cfg);

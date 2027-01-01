@@ -5,16 +5,22 @@
 mod app;
 mod commands;
 mod desktop;
+mod file_dialog;
 mod gpu;
+mod hotkey;
 mod icons;
 mod ipc;
 mod items;
 mod layout;
 mod model;
+mod notify;
 mod paint;
 mod rename;
+mod rules;
+mod rules_ui;
 mod settings_ui;
 mod tray;
+mod update;
 mod win;
 
 use std::collections::HashMap;
@@ -136,7 +142,8 @@ fn print_help() {
            --version           Print the version and exit\n  \
            --help              Print this help and exit\n\n\
          While running: a click on the tray icon opens the settings; right-click shows the menu.\n\
-         Ctrl+Alt+Space shows or hides the fences. Double-click the empty desktop does the same.\n\n\
+         The show/hide hotkey (default Ctrl+Alt+Space) shows or hides the fences; change it in\n\
+         Settings. Double-click the empty desktop does the same.\n\n\
          AI and automation: rustfence-cli --help (status, fence and item commands, MCP server).\n  \
          Register an MCP client with: rustfence-cli mcp",
         env!("CARGO_PKG_VERSION")
@@ -501,6 +508,8 @@ fn real_main() -> i32 {
     );
     let mut changed = cfg.ensure_initialized(&desktop_items, &area, &m);
     changed |= cfg.sync_items(&desktop_items);
+    // Bring back fences that were left on a monitor which is no longer connected.
+    changed |= app::rescue_fences(&mut cfg, &win::monitor_work_areas());
     // A GPU option saved on another PC stays off when Direct3D 11 is not available.
     if cfg.use_gpu && !gpu::probe() {
         cfg.use_gpu = false;
@@ -587,13 +596,21 @@ fn real_main() -> i32 {
     // SAFETY: standard Win32 message loop for this thread's windows.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            // The settings window behaves as a dialog: Tab, arrow keys, Enter and Esc.
-            if let Some(settings) = app::try_with_app(|a| a.settings)
+            // Settings and the rules dialog behave as dialogs: Tab, arrows, Enter and Esc.
+            // Each open dialog gets a chance, because the rules dialog is owned by settings.
+            let settings = app::try_with_app(|a| a.settings)
                 .and_then(|s| s)
-                .filter(|h| !h.0.is_null())
-                && (msg.hwnd == settings || IsChild(settings, msg.hwnd).as_bool())
-                && IsDialogMessageW(settings, &msg).as_bool()
-            {
+                .filter(|h| !h.0.is_null());
+            let mut handled = false;
+            for dialog in [rules_ui::window(), settings].into_iter().flatten() {
+                if (msg.hwnd == dialog || IsChild(dialog, msg.hwnd).as_bool())
+                    && IsDialogMessageW(dialog, &msg).as_bool()
+                {
+                    handled = true;
+                    break;
+                }
+            }
+            if handled {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -670,7 +687,8 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             fence: f.clone(),
             items: fitems,
             hover: Hot::None,
-            selected: None,
+            selected: Default::default(),
+            search: String::new(),
             drag_source: None,
             drop_slot: None,
             scroll: 0,

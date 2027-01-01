@@ -173,6 +173,37 @@ pub fn monitor_rects() -> Vec<Rect> {
     list
 }
 
+/// Work areas (screen rectangles without the taskbar) of every monitor in the current layout.
+pub fn monitor_work_areas() -> Vec<Rect> {
+    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the Vec<Rect> pointer passed to EnumDisplayMonitors below.
+        let list = &mut *(data.0 as *mut Vec<Rect>);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid MONITORINFO buffer with cbSize set.
+        if GetMonitorInfoW(hmon, &mut info as *mut MONITORINFO).as_bool() {
+            list.push(rect_from_win(info.rcWork));
+        }
+        BOOL(1)
+    }
+    let mut list: Vec<Rect> = Vec::new();
+    // SAFETY: the callback only touches `list` through the pointer passed as lParam.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM(&mut list as *mut Vec<Rect> as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push(primary_work_area());
+    }
+    list
+}
+
 /// Work area of the primary monitor.
 pub fn primary_work_area() -> Rect {
     monitor_info(monitor_for_point(0, 0, MONITOR_DEFAULTTOPRIMARY))

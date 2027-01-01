@@ -30,10 +30,19 @@ i `%APPDATA%\RustFence` og røres ikke ved installation eller afinstallation.
 - Sortér efter navn, dato, type eller størrelse.
 - Tilpas udseende: gennemsigtighed, hjørner, ikon- og tekststørrelse, skygge, glans,
   farver og temaer.
-- Vis eller skjul alle rammer med `Ctrl+Alt+Space` eller et dobbeltklik på det tomme
-  skrivebord.
+- Vis eller skjul alle rammer med `Ctrl+Alt+Space` (kan ændres i indstillingerne) eller et
+  dobbeltklik på det tomme skrivebord. Vælg «Show only this fence» for at se én ramme ad gangen.
+- Vælg flere ikoner med Ctrl+klik eller Shift+klik, og træk dem samlet til en anden ramme.
+- Skriv i en ramme for at finde et ikon; Enter hopper til næste match, og Esc rydder søgningen.
+- Lav dine egne regler for auto-organisering, fx «filer med .pdf i navnet Rapport skal i rammen
+  Dokumenter». Ved auto-organisering opretter reglerne selv rammen, hvis den mangler.
+- Rammerne følger skærm-, opløsnings- og skaleringændringer live; en ramme, der ender uden for
+  skærmen, flyttes tilbage.
+- Eksportér og importér layoutet som JSON, og få en automatisk backup i `backups`-mappen.
 - Under «Performance» kan du vælge GPU-tegning og en bestemt CPU. GPU er slået fra, og CPU
-  står på «All CPUs» som standard.
+  står på «All CPUs» som standard. Under «About RustFence» står versionen. RustFence tjekker
+  automatisk for nye udgaver ved opstart og viser det der; knappen starter et nyt tjek og åbner
+  GitHub-releases.
 
 ## Kom i gang
 

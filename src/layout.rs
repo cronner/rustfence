@@ -326,6 +326,66 @@ pub fn hit_test(f: &Fence, n: usize, scroll: i32, m: &Metrics, px: i32, py: i32)
     Hot::Body
 }
 
+/// True when enough of the fence title bar is inside one of the work areas to grab it.
+pub fn title_bar_visible(x: i32, y: i32, w: i32, title_h: i32, areas: &[Rect]) -> bool {
+    if areas.is_empty() {
+        return true;
+    }
+    let th = title_h.max(1);
+    let bar = Rect::new(x, y, w, th);
+    areas.iter().any(|a| {
+        bar.intersection(a)
+            .is_some_and(|i| i.w >= w.min(120) && i.h >= th)
+    })
+}
+
+/// Keep a fence reachable after a monitor, resolution or work-area change. A fence whose
+/// title bar is still inside a work area stays put; any other fence moves to the nearest work
+/// area with its title bar and as much of the panel as fits inside it.
+pub fn rescue_position(
+    x: i32,
+    y: i32,
+    w: i32,
+    panel_h: i32,
+    title_h: i32,
+    areas: &[Rect],
+) -> (i32, i32) {
+    if title_bar_visible(x, y, w, title_h, areas) || areas.is_empty() {
+        return (x, y);
+    }
+    let cx = x + w / 2;
+    let cy = y + panel_h / 2;
+    let dist2 = |a: &Rect| -> i64 {
+        let dx = (cx - (a.x + a.w / 2)) as i64;
+        let dy = (cy - (a.y + a.h / 2)) as i64;
+        dx * dx + dy * dy
+    };
+    let Some(area) = areas.iter().min_by_key(|a| dist2(a)) else {
+        return (x, y);
+    };
+    let max_x = (area.x + area.w - w).max(area.x);
+    let max_y = (area.y + area.h - panel_h).max(area.y);
+    (x.clamp(area.x, max_x), y.clamp(area.y, max_y))
+}
+
+#[cfg(test)]
+mod rescue_tests {
+    use super::*;
+
+    #[test]
+    fn rescue_moves_only_unreachable_fences_into_the_nearest_work_area() {
+        let areas = [Rect::new(0, 0, 1000, 800)];
+        // Title bar on screen: stay exactly where it is.
+        assert_eq!(rescue_position(100, 100, 300, 200, 30, &areas), (100, 100));
+        // Off the right edge: clamp inside the work area.
+        assert_eq!(rescue_position(2000, 100, 300, 200, 30, &areas), (700, 100));
+        // Above the screen: move down so the whole panel fits.
+        assert_eq!(rescue_position(100, -300, 300, 200, 30, &areas), (100, 0));
+        // No monitors reported: leave the fence alone.
+        assert_eq!(rescue_position(2000, 100, 300, 200, 30, &[]), (2000, 100));
+    }
+}
+
 /// Insertion slot (0..=n) for a drop at panel coordinates.
 pub fn slot_at(f: &Fence, n: usize, scroll: i32, m: &Metrics, px: i32, py: i32) -> usize {
     if n == 0 {

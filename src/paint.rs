@@ -8,7 +8,7 @@
 //! `UpdateLayeredWindow`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -59,7 +59,9 @@ pub struct FencePaint {
     pub fence: Fence,
     pub items: Vec<DesktopItem>,
     pub hover: Hot,
-    pub selected: Option<usize>,
+    pub selected: HashSet<String>,
+    /// Active type-to-find query; matches are highlighted and counted in the panel.
+    pub search: String,
     pub drag_source: Option<usize>,
     pub drop_slot: Option<usize>,
     pub scroll: i32,
@@ -1119,6 +1121,7 @@ struct ContentKey {
     /// Per item: it has no shell icon yet, so its cell shows a neutral placeholder.
     missing: Vec<bool>,
     collapse_hover: bool,
+    search: String,
 }
 
 impl ContentKey {
@@ -1137,6 +1140,7 @@ impl ContentKey {
                 .map(|i| icons::peek(&i.key, p.m.icon).is_none())
                 .collect(),
             collapse_hover: p.hover == Hot::Collapse,
+            search: p.search.clone(),
         }
     }
 }
@@ -1260,7 +1264,7 @@ pub fn redraw_fence(hwnd: HWND, p: &FencePaint) {
             } else {
                 Hot::None
             };
-            still.selected = None;
+            still.selected.clear();
             still.drag_source = None;
             still.drop_slot = None;
             // Scroll only moves the cells, so the expensive part of the frame (shadow, glass
@@ -1286,8 +1290,10 @@ pub fn redraw_fence(hwnd: HWND, p: &FencePaint) {
         if let Hot::Icon(i) = p.hover {
             cells.push(i);
         }
-        if let Some(i) = p.selected {
-            cells.push(i);
+        for (i, item) in p.items.iter().enumerate() {
+            if p.selected.contains(&item.key) {
+                cells.push(i);
+            }
         }
         if let Some(i) = p.drag_source {
             cells.push(i);
@@ -1593,6 +1599,46 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
         draw_cell(g, p, i, cols, &pal, body_top, body_bottom);
     }
 
+    if !p.search.trim().is_empty() {
+        let query = p.search.trim();
+        let hits = p
+            .items
+            .iter()
+            .filter(|item| search_matches_item(item, query))
+            .count();
+        let message = if hits == 0 {
+            format!("Find: {query}  (no matches)   Esc clears")
+        } else {
+            format!(
+                "Find: {query}  ({hits} match{})   Esc clears",
+                if hits == 1 { "" } else { "es" }
+            )
+        };
+        let hint_font = cached_font(m.hint_font(), Weight::Regular);
+        let fmt = make_fmt(StringAlignmentCenter, StringAlignmentCenter, true, true);
+        let pill_h = (22.0 * s).round();
+        let pill_w = (w - 24.0 * s).clamp(80.0 * s, 280.0 * s);
+        let pill_x = x0 + (w - pill_w) / 2.0;
+        let pill_y = body_bottom - 8.0 * s - pill_h;
+        let bg = if light {
+            argb(228, 245, 245, 250)
+        } else {
+            argb(224, 16, 20, 30)
+        };
+        fill_round(g, pill_x, pill_y, pill_w, pill_h, 8.0 * s, bg);
+        draw_text(
+            g,
+            &message,
+            hint_font,
+            fmt.fmt,
+            pill_x + 6.0 * s,
+            pill_y,
+            pill_w - 12.0 * s,
+            pill_h,
+            pal.ink(235),
+        );
+    }
+
     // Drop indicator
     if let Some(slot) = p.drop_slot {
         let cell = layout::cell_rect(slot.min(n), p.scroll, cols, m);
@@ -1620,6 +1666,12 @@ unsafe fn draw_fence_base(g: *mut GpGraphics, p: &FencePaint) {
 /// Draw one grid cell in the body pass: its highlight box, the neutral placeholder while no
 /// icon is loaded, and the label. Highlight priority matches the app: drag source, selection,
 /// then hover.
+#[allow(clippy::too_many_arguments)]
+unsafe fn search_matches_item(item: &DesktopItem, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    !q.is_empty() && (item.name.to_lowercase().contains(&q) || item.key.to_lowercase().contains(&q))
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_cell(
     g: *mut GpGraphics,
@@ -1659,7 +1711,8 @@ unsafe fn draw_cell(
         );
         return;
     }
-    if p.selected == Some(i) {
+    let search_match = search_matches_item(item, &p.search);
+    if p.selected.contains(&item.key) {
         // Selection uses a translucent light box.
         fill_round(
             g,
@@ -1689,6 +1742,18 @@ unsafe fn draw_cell(
             cell_h - 2.0 * inset,
             9.0 * s,
             pal.ink(24),
+        );
+    }
+    if search_match {
+        stroke_round(
+            g,
+            cx + inset,
+            cy + inset,
+            cell_w - 2.0 * inset,
+            cell_h - 2.0 * inset,
+            9.0 * s,
+            argb(230, 76, 154, 255),
+            2.0 * s,
         );
     }
     // Neutral placeholder while the shell has no icon (or when it failed to load).
