@@ -232,6 +232,52 @@ pub fn track_mouse_leave(hwnd: HWND) {
     }
 }
 
+/// Number of logical processors in this process's processor group (at least 1).
+pub fn logical_cpu_count() -> u32 {
+    use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    let mut info = SYSTEM_INFO::default();
+    // SAFETY: `info` is a valid out-pointer for the call.
+    unsafe {
+        GetSystemInfo(&mut info);
+    }
+    info.dwNumberOfProcessors.max(1)
+}
+
+/// Restrict every thread in this process to one logical CPU, or to all CPUs when `cpu` is
+/// `None`. Returns false without changing the mask when `cpu` does not exist.
+pub fn set_cpu_affinity(cpu: Option<u32>) -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask,
+    };
+    // SAFETY: the current process pseudo-handle needs no cleanup and both masks are valid
+    // out-pointers.
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut process_mask = 0usize;
+        let mut system_mask = 0usize;
+        if GetProcessAffinityMask(process, &mut process_mask, &mut system_mask).is_err() {
+            return false;
+        }
+        let mask = match cpu {
+            None => system_mask,
+            Some(i) => {
+                if i as usize >= usize::BITS as usize {
+                    return false;
+                }
+                let bit = 1usize << i;
+                if system_mask & bit == 0 {
+                    return false;
+                }
+                bit
+            }
+        };
+        if mask == 0 {
+            return false;
+        }
+        SetProcessAffinityMask(process, mask).is_ok()
+    }
+}
+
 /// Make an integer resource id (such as `1`) usable as a `PCWSTR`.
 pub fn int_resource(id: usize) -> windows::core::PCWSTR {
     windows::core::PCWSTR(id as *const u16)

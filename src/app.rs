@@ -409,6 +409,7 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
     let accent = model::color_rgb(&fence.color);
     let alpha = app.cfg.fence_opacity(&fence);
     let sheen = app.cfg.look.sheen;
+    let use_gpu = app.cfg.use_gpu;
     let anim_height = app.collapse_anims.get(&id).map(|&(from, to, start)| {
         let t = ((now_ms().saturating_sub(start)) as f32 / COLLAPSE_MS as f32).clamp(0.0, 1.0);
         (from as f32 + (to - from) as f32 * ease_out(t)).round() as i32
@@ -428,6 +429,7 @@ fn paint_job(app: &App, id: u64) -> Option<(HWND, FencePaint)> {
             accent,
             alpha,
             sheen,
+            use_gpu,
             anim_height,
             fade,
         },

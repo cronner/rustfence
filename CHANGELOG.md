@@ -4,6 +4,20 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2027.1.1] - 2027-01-01
+
+### Tilføjet
+
+- «Performance» i indstillingsvinduet: «Use the GPU» tegner rammernes baggrund og skygge med
+  Direct3D 11 og falder tilbage til CPU, hvis GPU'en ikke kan bruges. «CPU» begrænser hele
+  programmet til én logisk processor eller alle. GPU er slået fra, og CPU står på «All CPUs»
+  som standard (`use_gpu: false`, `cpu_affinity: null`). Er Direct3D 11 ikke tilgængelig, vises
+  GPU-valget som utilgængeligt og forbliver slået fra.
+
+### Ændret
+
+- README er nu en kort forside; alle tekniske detaljer står i `TECHNICAL.md`.
+
 ## [2027.1.0] - 2027-01-01
 
 ### Rettet

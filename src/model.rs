@@ -419,6 +419,12 @@ pub struct Config {
     /// Double-click on the empty desktop toggles quick-hide.
     #[serde(default = "yes")]
     pub double_click_peek: bool,
+    /// Paint the panel backdrop and shadow on the GPU. Off by default.
+    #[serde(default)]
+    pub use_gpu: bool,
+    /// Restrict the process to this logical processor; `None` uses every CPU.
+    #[serde(default)]
+    pub cpu_affinity: Option<u32>,
     /// Items that are shown as free icons on the desktop (not inside a fence).
     #[serde(default)]
     pub desktop_icons: Vec<String>,
@@ -446,6 +452,8 @@ impl Default for Config {
             fences: Vec::new(),
             hide_desktop_icons: true,
             double_click_peek: true,
+            use_gpu: false,
+            cpu_affinity: None,
             desktop_icons: Vec::new(),
             free_positions: BTreeMap::new(),
             disabled_categories: Vec::new(),
@@ -1533,6 +1541,9 @@ mod tests {
         let cfg: Config =
             serde_json::from_str(r#"{"version":1,"fences":[],"opacity":128}"#).unwrap();
         assert_eq!(cfg.look, Look::default());
+        // Performance options stay off on older configs: CPU painting and all CPUs.
+        assert!(!cfg.use_gpu);
+        assert_eq!(cfg.cpu_affinity, None);
         assert_eq!(
             (
                 cfg.look.corner_radius,

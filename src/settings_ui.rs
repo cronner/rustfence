@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::app::{self, App, Effect};
+use crate::gpu;
 use crate::layout::Metrics;
 use crate::model;
 use crate::win;
@@ -73,6 +74,8 @@ const ID_BORDER_COLOR: i32 = 134;
 const ID_PRESET_DEFAULT: i32 = 135;
 const ID_PRESET_SOFT: i32 = 136;
 const ID_PRESET_BOLD: i32 = 137;
+const ID_USE_GPU: i32 = 138;
+const ID_CPU_COMBO: i32 = 139;
 
 /// The colors offered in the color box: the model's palette plus the classic teal glass.
 fn color_choices() -> Vec<(&'static str, String)> {
@@ -194,6 +197,8 @@ struct Snapshot {
     sheen_strength: u8,
     title_color: String,
     border_color: String,
+    use_gpu: bool,
+    cpu_affinity: Option<u32>,
 }
 
 fn register_class() {
@@ -295,7 +300,7 @@ pub fn open() {
     // whole window, so the bottom controls never end up off-screen.
     let s = (dpi as f32 / 96.0)
         .clamp(1.0, 4.0)
-        .min((center.h - 24).max(1) as f32 / 816.0)
+        .min((center.h - 24).max(1) as f32 / 930.0)
         .min((center.w - 24).max(1) as f32 / 860.0)
         .max(0.6);
     let px = |v: f32| (v * s).round() as i32;
@@ -303,7 +308,7 @@ pub fn open() {
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let ex_style = WS_EX_APPWINDOW;
     let client_w = px(860.0);
-    let client_h = px(816.0);
+    let client_h = px(930.0);
     // SAFETY: all handles created below belong to the window and are released with it.
     unsafe {
         let mut rc = RECT {
@@ -751,13 +756,46 @@ unsafe fn create_controls(hwnd: HWND, s: f32, dpi: u32) {
         (px(748.0), px(722.0), px(90.0), px(28.0)),
     );
 
+    // Bottom: performance options (off by default).
+    c.group("Performance", (px(12.0), px(782.0), px(836.0), px(104.0)));
+    c.checkbox(
+        ID_USE_GPU,
+        "Use the GPU for the panel backdrop and shadow (falls back to CPU)",
+        (px(26.0), px(808.0), px(560.0), px(22.0)),
+    );
+    if !gpu::probe()
+        && let Some(box_hwnd) = ctl(hwnd, ID_USE_GPU)
+    {
+        set_text(
+            hwnd,
+            ID_USE_GPU,
+            "Use the GPU for the panel backdrop and shadow (unavailable on this PC)",
+        );
+        // SAFETY: disables our own checkbox when Direct3D 11 is not available.
+        unsafe {
+            let _ = EnableWindow(box_hwnd, false);
+        }
+    }
+    c.label("CPU:", (px(26.0), px(843.0), px(34.0), px(20.0)));
+    c.combobox(ID_CPU_COMBO, (px(64.0), px(839.0), px(140.0), px(240.0)));
+    if let Some(combo) = ctl(hwnd, ID_CPU_COMBO) {
+        combo_add(combo, "All CPUs");
+        for i in 0..win::logical_cpu_count().min(64) {
+            combo_add(combo, &format!("CPU {i}"));
+        }
+    }
+    c.label(
+        "All CPUs uses every logical processor. Applies at once.",
+        (px(216.0), px(843.0), px(420.0), px(20.0)),
+    );
+
     c.label(
         concat!(
             "RustFence ",
             env!("CARGO_PKG_VERSION"),
             " — changes are saved automatically"
         ),
-        (px(14.0), px(786.0), px(500.0), px(18.0)),
+        (px(14.0), px(900.0), px(500.0), px(18.0)),
     );
 }
 
@@ -824,6 +862,16 @@ fn build_snapshot(app: &App, wanted: Option<u64>) -> Snapshot {
         sheen_strength: look.sheen_strength,
         title_color: look.title_color.clone(),
         border_color: look.border_color.clone(),
+        use_gpu: app.cfg.use_gpu,
+        cpu_affinity: app.cfg.cpu_affinity,
+    }
+}
+
+/// Index in the CPU box: 0 is "All CPUs", `n + 1` is "CPU n".
+fn cpu_choice_index(cpu: Option<u32>, count: u32) -> usize {
+    match cpu {
+        Some(i) if i < count => i as usize + 1,
+        _ => 0,
     }
 }
 
@@ -1028,6 +1076,7 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
         (ID_SHEEN, snap.sheen),
         (ID_CENTER_TITLE, snap.center_title),
         (ID_SHOW_LABELS, snap.show_labels),
+        (ID_USE_GPU, snap.use_gpu),
     ] {
         if let Some(c) = ctl(hwnd, id) {
             let _ = SendMessageW(
@@ -1040,6 +1089,11 @@ unsafe fn refresh_details(hwnd: HWND, snap: &Snapshot) {
     }
     if let Some(combo) = ctl(hwnd, ID_OPACITY_COMBO) {
         let idx = opacity_index(snap.opacity);
+        let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+    }
+    if let Some(combo) = ctl(hwnd, ID_CPU_COMBO) {
+        let count = win::logical_cpu_count().min(64);
+        let idx = cpu_choice_index(snap.cpu_affinity, count);
         let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
     }
     set_text(hwnd, ID_TITLE_COLOR, &snap.title_color);
@@ -1267,6 +1321,43 @@ fn handle_command(hwnd: HWND, id: i32, code: u32) {
             })
             .unwrap_or_default();
             app::run_effects(effects);
+        }
+        ID_USE_GPU if code == BN_CLICKED => {
+            let effects = app::try_with_app(|app| {
+                // Do not switch the option on when Direct3D 11 is unavailable.
+                if !app.cfg.use_gpu && !gpu::probe() {
+                    return Vec::new();
+                }
+                app.cfg.use_gpu = !app.cfg.use_gpu;
+                vec![Effect::SaveConfig, Effect::RedrawAll]
+            })
+            .unwrap_or_default();
+            app::run_effects(effects);
+            refresh(hwnd);
+        }
+        ID_CPU_COMBO if code == CBN_SELCHANGE => {
+            let Some(idx) = combo_sel(hwnd, ID_CPU_COMBO) else {
+                return;
+            };
+            let cpu = if idx == 0 {
+                None
+            } else {
+                Some((idx - 1) as u32)
+            };
+            if win::set_cpu_affinity(cpu) {
+                let effects = app::try_with_app(|app| {
+                    if app.cfg.cpu_affinity == cpu {
+                        return Vec::new();
+                    }
+                    app.cfg.cpu_affinity = cpu;
+                    vec![Effect::SaveConfig]
+                })
+                .unwrap_or_default();
+                app::run_effects(effects);
+            } else {
+                // The CPU could not be selected: show the stored choice again.
+                refresh(hwnd);
+            }
         }
         ID_LOCK_ALL | ID_UNLOCK_ALL if code == BN_CLICKED => {
             let locked = id == ID_LOCK_ALL;
@@ -1629,6 +1720,15 @@ mod tests {
         assert_eq!(nearest_index(&CORNER_VALUES, 99), 4);
         assert_eq!(nearest_index(&TEXT_VALUES, 95), 1);
         assert_eq!(nearest_index(&ICON_VALUES, 46), 2);
+    }
+
+    #[test]
+    fn cpu_choice_maps_all_cpus_to_zero_and_cpu_n_to_n_plus_one() {
+        assert_eq!(cpu_choice_index(None, 8), 0);
+        assert_eq!(cpu_choice_index(Some(0), 8), 1);
+        assert_eq!(cpu_choice_index(Some(7), 8), 8);
+        assert_eq!(cpu_choice_index(Some(8), 8), 0);
+        assert_eq!(cpu_choice_index(Some(3), 0), 0);
     }
 
     #[test]

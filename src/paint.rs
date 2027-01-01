@@ -43,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::gpu;
 use crate::icons;
 use crate::layout::{self, Hot, Metrics, Rect};
 use crate::model::{self, DesktopItem, Fence};
@@ -68,6 +69,8 @@ pub struct FencePaint {
     pub alpha: u8,
     /// Draw the glass sheen highlight from the top edge.
     pub sheen: bool,
+    /// Rasterise the backdrop (shadow, glass, sheen) on the GPU when available.
+    pub use_gpu: bool,
     /// Panel height while a collapse or unfold animation runs; `None` uses the fence size.
     pub anim_height: Option<i32>,
     /// Window opacity 0..=255 while a quick-hide fade runs (255 is fully visible).
@@ -845,22 +848,18 @@ fn round_rect_sd(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f3
 
 /// Write the panel's soft shadow (premultiplied black) into the zeroed surface. The panel
 /// itself is drawn over it by GDI+, so only the fringe around the panel stays visible.
-unsafe fn draw_panel_shadow(surface: &mut Surface, p: &FencePaint) {
-    let f = &p.fence;
-    let m = &p.m;
-    let strength = SHADOW_STRENGTH * f32::from(m.shadow_strength.min(100)) / 100.0;
-    if m.shadow <= 0 || strength <= 0.0 {
+unsafe fn draw_panel_shadow(surface: &mut Surface, bp: &gpu::BackdropParams) {
+    if !bp.shadow_on {
         return;
     }
-    let s = m.scale;
-    let sh = m.shadow as f32;
-    let x = sh;
-    let y = sh;
-    let w = m.panel_width(f) as f32;
-    let ph = p.panel_height() as f32;
-    let blur = m.shadow as f32;
-    let off_y = 3.0 * s;
-    let radius = m.radius as f32;
+    let x = bp.sh;
+    let y = bp.sh;
+    let w = bp.panel_w;
+    let ph = bp.panel_h;
+    let blur = bp.blur;
+    let off_y = bp.off_y;
+    let radius = bp.radius;
+    let strength = bp.shadow_strength;
     let sw = surface.w as usize;
     let sh_px = surface.h as usize;
     let bits = surface.bytes_mut();
@@ -889,38 +888,23 @@ unsafe fn draw_panel_shadow(surface: &mut Surface, p: &FencePaint) {
 /// optional top sheen, composited over the shadow from [`draw_panel_shadow`]. GDI+ gradient
 /// fills cost about 100 ms per megapixel for a large panel, so the backdrop is rasterised
 /// here and GDI+ only draws the thin border and the overlay content on top.
-unsafe fn fill_glass_backdrop(surface: &mut Surface, p: &FencePaint) {
-    let f = &p.fence;
-    let m = &p.m;
-    let sh = m.shadow as f32;
-    let x = sh;
-    let y = sh;
-    let w = m.panel_width(f) as f32;
-    let ph = p.panel_height() as f32;
-    if w <= 0.0 || ph <= 0.0 {
+unsafe fn fill_glass_backdrop(surface: &mut Surface, bp: &gpu::BackdropParams) {
+    if !bp.glass_on {
         return;
     }
-    let radius = m.radius as f32;
-    let light = Palette::for_color(&f.color).light_panel;
-    let accent = p.accent;
-    let alpha = p.alpha as u32;
-    let top = with_alpha(
-        mix(accent, 0xFFFFFF, if light { 0.30 } else { 0.09 }),
-        (alpha + 6).min(255),
-    );
-    let bottom = with_alpha(
-        mix(accent, 0x000000, if light { 0.04 } else { 0.16 }),
-        alpha,
-    );
-    let (tr, tg, tb, ta) = unpack_f(top);
-    let (br, bg, bb, ba) = unpack_f(bottom);
+    let x = bp.sh;
+    let y = bp.sh;
+    let w = bp.panel_w;
+    let ph = bp.panel_h;
+    let radius = bp.radius;
+    let [tr, tg, tb, ta] = bp.top;
+    let [br, bg, bb, ba] = bp.bottom;
     let dr = br - tr;
     let dg = bg - tg;
     let db = bb - tb;
     let da = ba - ta;
-    let sheen_h = (ph * 0.55).max(1.0) + 4.0;
-    let sheen_max =
-        if light { 70.0 } else { 24.0 } / 255.0 * (f32::from(m.sheen_strength.min(100)) / 100.0);
+    let sheen_h = bp.sheen_h;
+    let sheen_max = bp.sheen_max;
     let sw = surface.w as usize;
     let sh_px = surface.h as usize;
     let bits = surface.bytes_mut();
@@ -935,7 +919,7 @@ unsafe fn fill_glass_backdrop(surface: &mut Surface, p: &FencePaint) {
         let cg = tg + dg * ty;
         let cb = tb + db * ty;
         let ca = ta + da * ty;
-        let sheen = if p.sheen {
+        let sheen = if bp.sheen_on {
             sheen_max * (1.0 - ((fy - y) / sheen_h).clamp(0.0, 1.0))
         } else {
             0.0
@@ -977,10 +961,66 @@ fn unpack_f(c: u32) -> (f32, f32, f32, f32) {
     )
 }
 
+/// The single description of a fence backdrop, shared by the CPU rasteriser
+/// ([`draw_panel_shadow`] + [`fill_glass_backdrop`]) and the GPU compute shader.
+fn backdrop_params(p: &FencePaint, surf_w: i32, surf_h: i32) -> gpu::BackdropParams {
+    let f = &p.fence;
+    let m = &p.m;
+    let sh = m.shadow as f32;
+    let panel_w = m.panel_width(f) as f32;
+    let panel_h = p.panel_height() as f32;
+    let radius = m.radius as f32;
+    let strength = SHADOW_STRENGTH * f32::from(m.shadow_strength.min(100)) / 100.0;
+    let light = Palette::for_color(&f.color).light_panel;
+    let accent = p.accent;
+    let alpha = p.alpha as u32;
+    let top = unpack_f(with_alpha(
+        mix(accent, 0xFFFFFF, if light { 0.30 } else { 0.09 }),
+        (alpha + 6).min(255),
+    ));
+    let bottom = unpack_f(with_alpha(
+        mix(accent, 0x000000, if light { 0.04 } else { 0.16 }),
+        alpha,
+    ));
+    let sheen_h = (panel_h * 0.55).max(1.0) + 4.0;
+    let sheen_max =
+        if light { 70.0 } else { 24.0 } / 255.0 * (f32::from(m.sheen_strength.min(100)) / 100.0);
+    gpu::BackdropParams {
+        surf_w,
+        surf_h,
+        sh,
+        panel_w,
+        panel_h,
+        radius,
+        blur: sh,
+        shadow_strength: strength,
+        shadow_on: m.shadow > 0 && strength > 0.0,
+        off_y: 3.0 * m.scale,
+        top: [top.0, top.1, top.2, top.3],
+        bottom: [bottom.0, bottom.1, bottom.2, bottom.3],
+        glass_on: panel_w > 0.0 && panel_h > 0.0,
+        sheen_on: p.sheen,
+        sheen_h,
+        sheen_max,
+    }
+}
+
+/// Fill the shadow and glass backdrop: on the GPU when enabled and available, otherwise on
+/// the CPU. The GPU path writes every pixel; on failure the CPU path starts from a clean
+/// surface.
+unsafe fn paint_backdrop(surface: &mut Surface, p: &FencePaint) {
+    let params = backdrop_params(p, surface.w, surface.h);
+    if p.use_gpu && gpu::render_backdrop(surface.bytes_mut(), &params) {
+        return;
+    }
+    surface.bytes_mut().fill(0);
+    draw_panel_shadow(surface, &params);
+    fill_glass_backdrop(surface, &params);
+}
+
 /// Paint one fence surface from scratch: soft shadow, glass backdrop, overlay, icons.
 unsafe fn paint_fence(surface: &mut Surface, p: &FencePaint) {
-    draw_panel_shadow(surface, p);
-    fill_glass_backdrop(surface, p);
+    paint_backdrop(surface, p);
     paint_overlay(surface, p);
 }
 
@@ -1038,6 +1078,7 @@ struct BackdropKey {
     sheen_strength: u8,
     alpha: u8,
     sheen: bool,
+    use_gpu: bool,
     accent: u32,
     outer_w: i32,
     outer_h: i32,
@@ -1056,6 +1097,7 @@ impl BackdropKey {
             sheen_strength: p.m.sheen_strength,
             alpha: p.alpha,
             sheen: p.sheen,
+            use_gpu: p.use_gpu,
             accent: p.accent,
             outer_w: outer.w,
             outer_h: outer.h,
@@ -1172,8 +1214,7 @@ pub fn redraw_fence(hwnd: HWND, p: &FencePaint) {
                 .is_some_and(|e| e.backdrop_key == bkey && e.backdrop.len() == len)
         });
         if !backdrop_hit {
-            draw_panel_shadow(&mut surface, p);
-            fill_glass_backdrop(&mut surface, p);
+            paint_backdrop(&mut surface, p);
             let pixels = surface.bytes_mut().to_vec();
             CACHES.with(|c| {
                 if let Some(e) = c.borrow_mut().get_mut(&slot) {

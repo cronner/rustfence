@@ -5,6 +5,7 @@
 mod app;
 mod commands;
 mod desktop;
+mod gpu;
 mod icons;
 mod ipc;
 mod items;
@@ -197,6 +198,18 @@ fn print_info(args: &Args) {
         "config: {} ({} fences)",
         config_path.display(),
         cfg.fences.len()
+    );
+    println!(
+        "options: use_gpu={} cpu_affinity={:?}",
+        cfg.use_gpu, cfg.cpu_affinity
+    );
+    println!(
+        "gpu (Direct3D 11): {}",
+        if gpu::probe() {
+            "available"
+        } else {
+            "unavailable"
+        }
     );
     // SAFETY: loads our own embedded icon resource; a missing icon only yields an error.
     let icon = unsafe { LoadIconW(Some(win::hinstance()), win::int_resource(1)) };
@@ -477,6 +490,9 @@ fn real_main() -> i32 {
     }
 
     let mut cfg = model::load_config(&config_path);
+    // Limit the whole process to the chosen CPU before any worker threads start; the
+    // default (`None`) uses every logical processor.
+    let cpu_ok = win::set_cpu_affinity(cfg.cpu_affinity);
     let desktop_items = items::scan_items_in(&scan_dirs(&args));
     let area = args.area.unwrap_or_else(win::primary_work_area);
     let m = Metrics::with_look(
@@ -485,6 +501,17 @@ fn real_main() -> i32 {
     );
     let mut changed = cfg.ensure_initialized(&desktop_items, &area, &m);
     changed |= cfg.sync_items(&desktop_items);
+    // A GPU option saved on another PC stays off when Direct3D 11 is not available.
+    if cfg.use_gpu && !gpu::probe() {
+        cfg.use_gpu = false;
+        changed = true;
+    }
+    // An entry for a CPU that does not exist falls back to all CPUs.
+    if !cpu_ok && cfg.cpu_affinity.is_some() {
+        cfg.cpu_affinity = None;
+        let _ = win::set_cpu_affinity(None);
+        changed = true;
+    }
     if changed {
         let _ = model::save_config(&config_path, &cfg);
     }
@@ -628,6 +655,9 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
         return;
     }
     let map: HashMap<&str, &DesktopItem> = items.iter().map(|i| (i.key.as_str(), i)).collect();
+    if cfg.use_gpu {
+        gpu::reset_used();
+    }
     for f in &cfg.fences {
         let dpi = win::dpi_for_point(f.x + f.width / 2, f.y + 16);
         let m = Metrics::with_look(dpi as f32 / 96.0, &cfg.look);
@@ -648,6 +678,7 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             accent: model::color_rgb(&f.color),
             alpha: cfg.fence_opacity(f),
             sheen: cfg.look.sheen,
+            use_gpu: cfg.use_gpu,
             anim_height: None,
             fade: 255,
         };
@@ -672,6 +703,16 @@ fn run_preview(dir: &Path, cfg: &model::Config, items: &[DesktopItem], area_m: &
             ),
             Err(e) => println!("fence {}: write failed: {e}", f.id),
         }
+    }
+    if cfg.use_gpu {
+        println!(
+            "gpu backdrop: {}",
+            if gpu::was_used() {
+                "used"
+            } else {
+                "unavailable (CPU fallback)"
+            }
+        );
     }
     for (i, key) in cfg.desktop_icons.iter().enumerate() {
         let Some(item) = map.get(key.as_str()) else {

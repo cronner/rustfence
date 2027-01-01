@@ -251,6 +251,8 @@ pub(crate) fn execute(app: &mut App, cmd: &str, args: &Value) -> (Value, Vec<Eff
                     "hotkey": app.hotkey,
                     "icons_hidden": app.icons_hidden,
                     "hide_desktop_icons": app.cfg.hide_desktop_icons,
+                    "use_gpu": app.cfg.use_gpu,
+                    "cpu_affinity": app.cfg.cpu_affinity,
                     "area": {"x": area.x, "y": area.y, "width": area.w, "height": area.h},
                 })),
                 effects,
