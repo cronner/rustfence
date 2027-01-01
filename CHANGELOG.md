@@ -4,6 +4,15 @@ Alle vigtige ændringer i RustFence står her. Formatet følger
 [Keep a Changelog](https://keepachangelog.com/da/1.1.0/), og versionen følger
 kalenderversionering (`YYYY.MÅNED.PATCH`).
 
+## [2027.1.4] - 2027-01-01
+
+### Rettet
+
+- Musemarkøren kunne vise en loading-cirkel (Windows' travle markør), når den var over en
+  ramme eller et frit ikon. Rammens vinduesklasse bruger nu standardmarkøren, og rammen og
+  ikonerne sætter selv den rigtige markør (hånd, flyt eller pil), så de ikke arver Explorers
+  travle markør.
+
 ## [2027.1.3] - 2027-01-01
 
 ### Rettet

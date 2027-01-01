@@ -25,8 +25,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, GWLP_USERDATA, GetMessageW, GetSystemMetrics, HC_ACTION, HCURSOR,
-    HMENU, HWND_BOTTOM, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE, KillTimer,
-    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    HMENU, HTCLIENT, HWND_BOTTOM, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENWSE,
+    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostMessageW,
     PostQuitMessage, PostThreadMessageW, RegisterClassExW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SW_HIDE,
     SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -36,10 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_VISIBLE, WindowFromPoint,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASS_STYLES,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -643,7 +643,9 @@ pub fn register_classes() {
                     cbWndExtra: 0,
                     hInstance: hinst,
                     hIcon: Default::default(),
-                    hCursor: Default::default(),
+                    // Give every class the standard arrow so Windows never inherits Explorer's
+                    // busy (app-starting) cursor through the desktop parent window.
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     hbrBackground: HBRUSH::default(),
                     lpszMenuName: PCWSTR::null(),
                     lpszClassName: name,
@@ -918,8 +920,51 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+/// Cursor for a fence hit-test target. Used by both mouse moves and WM_SETCURSOR so the
+/// fence never inherits Explorer's busy/app-starting cursor.
+fn cursor_for_hot(app: &App, hot: Hot, locked: bool) -> HCURSOR {
+    match hot {
+        Hot::Collapse | Hot::Icon(_) => app.cursors.hand,
+        Hot::Resize => app.cursors.size_nwse,
+        Hot::Title | Hot::Body if !locked => app.cursors.size_all,
+        _ => app.cursors.arrow,
+    }
+}
+
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_SETCURSOR => {
+            // Non-client hit tests keep the default system cursor.
+            if (lp.0 & 0xffff) != HTCLIENT as isize {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            let handled = try_with_app(|app| {
+                let id = app
+                    .views
+                    .iter()
+                    .find(|(_, v)| v.hwnd == hwnd)
+                    .map(|(id, _)| *id)?;
+                let fence = app.cfg.find(id)?.clone();
+                let view = app.views.get(&id)?.clone();
+                let m = fence_metrics(&app.cfg, &fence);
+                let (sx, sy) = win::cursor_pos();
+                let (cx, cy) = win::screen_to_client(hwnd, sx, sy);
+                let hot = layout::hit_test(
+                    &fence,
+                    fence.items.len(),
+                    view.scroll,
+                    &m,
+                    cx - m.shadow,
+                    cy - m.shadow,
+                );
+                win::set_cursor(cursor_for_hot(app, hot, fence.locked));
+                Some(())
+            });
+            if handled.is_some() {
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -956,6 +1001,16 @@ fn free_key_by_hwnd(app: &App, hwnd: HWND) -> Option<String> {
 
 unsafe extern "system" fn free_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_SETCURSOR => {
+            if (lp.0 & 0xffff) != HTCLIENT as isize {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            if let Some(cursor) = try_with_app(|app| app.cursors.hand) {
+                win::set_cursor(cursor);
+                return LRESULT(1);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1274,13 +1329,7 @@ fn fence_msg(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opt
                     effects.push(Effect::Redraw(id));
                 }
             }
-            let cursor = match hot {
-                Hot::Collapse | Hot::Icon(_) => app.cursors.hand,
-                Hot::Resize => app.cursors.size_nwse,
-                Hot::Title | Hot::Body if !f.locked => app.cursors.size_all,
-                _ => app.cursors.arrow,
-            };
-            win::set_cursor(cursor);
+            win::set_cursor(cursor_for_hot(app, hot, f.locked));
             if let Some(v) = app.views.get_mut(&id)
                 && !v.tracking
             {
